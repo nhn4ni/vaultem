@@ -1,1271 +1,717 @@
 <?php
 error_reporting(E_ALL);
-ini_set('display_errors', 1);
+ini_set('display_errors', 0);          // jangan tunjuk error PHP kepada user
 date_default_timezone_set('Asia/Kuala_Lumpur');
 
 session_start();
 
-$host = 'localhost';
-$username = 'root';
-$password = '';
-$database = 'utem_accommodation';
+// ───────────────────────── TETAPAN ─────────────────────────
+const EMERGENCY_FEE = 5.00;   // tukar jadi 10.00 kalau nak RM10
+const MAX_ITEMS     = 3;
 
-$conn = mysqli_connect($host, $username, $password, $database);
+// Katalog barang: nama field => [nama, saiz, harga]
+$catalog = [
+    'bigBagQty'    => ['Big Bag',        'L', 7.00],
+    'medBagQty'    => ['Medium Bag',     'M', 5.00],
+    'smallBagQty'  => ['Small Bag',      'S', 3.00],
+    'largeLugQty'  => ['Large Luggage',  'L', 10.00],
+    'medLugQty'    => ['Medium Luggage', 'M', 8.00],
+    'smallLugQty'  => ['Small Luggage',  'S', 6.00],
+    'bigBoxQty'    => ['Big Box',        'L', 5.00],
+    'medBoxQty'    => ['Medium Box',     'M', 3.00],
+    'smallBoxQty'  => ['Small Box',      'S', 2.00],
+    'bucketQty'    => ['Bucket/Pail',    'M', 3.00],
+    'otherQty'     => ['Other',          'M', 5.00],
+];
+
+// Kumpulan dropdown dalam borang
+$groups = [
+    'Bag'     => ['bagDropdown',     ['bigBagQty', 'medBagQty', 'smallBagQty']],
+    'Luggage' => ['luggageDropdown', ['largeLugQty', 'medLugQty', 'smallLugQty']],
+    'Box'     => ['boxDropdown',     ['bigBoxQty', 'medBoxQty', 'smallBoxQty']],
+];
+
+// ───────────────────────── DATABASE ─────────────────────────
+$conn = mysqli_connect('localhost', 'root', '', 'utem_accommodation');
 if (!$conn) {
-    die("Connection failed: " . mysqli_connect_error());
+    die("Connection failed. Please try again later.");
 }
+mysqli_set_charset($conn, 'utf8mb4');
 
-$student_id   = $_SESSION['Student_ID'] ?? '';
-$studentIdEsc = mysqli_real_escape_string($conn, $student_id);
+// ───────────────────────── LOGIN CHECK ─────────────────────────
+if (empty($_SESSION['Student_ID'])) {
+    header("Location: login.php");
+    exit();
+}
+$student_id = $_SESSION['Student_ID'];
 
-// ── Block if student already has an active booking ────────────────────────────
-$activeChk = mysqli_query($conn, "
-    SELECT COUNT(*) AS c FROM booking
-    WHERE Student_ID = '$studentIdEsc'
-    AND LOWER(Booking_Status) NOT IN ('rejected', 'collected', 'cancelled_unpaid', 'cancelled', 'waived', 'settled')
+// Jantina pelajar
+$stmt = mysqli_prepare($conn, "SELECT Gender FROM student WHERE Student_ID = ?");
+mysqli_stmt_bind_param($stmt, "s", $student_id);
+mysqli_stmt_execute($stmt);
+mysqli_stmt_bind_result($stmt, $studentGender);
+if (!mysqli_stmt_fetch($stmt)) {
+    mysqli_stmt_close($stmt);
+    die("No student record found. Please log in again.");
+}
+mysqli_stmt_close($stmt);
+
+// Sudah ada booking aktif? (satu pelajar satu booking aktif)
+$stmt = mysqli_prepare($conn, "
+    SELECT COUNT(*) FROM booking
+    WHERE Student_ID = ?
+    AND LOWER(Booking_Status) NOT IN ('rejected','collected','cancelled_unpaid','cancelled','waived','settled')
 ");
-$activeRow = mysqli_fetch_assoc($activeChk);
-if ($activeRow['c'] > 0) {
+mysqli_stmt_bind_param($stmt, "s", $student_id);
+mysqli_stmt_execute($stmt);
+mysqli_stmt_bind_result($stmt, $activeCount);
+mysqli_stmt_fetch($stmt);
+mysqli_stmt_close($stmt);
+if ($activeCount > 0) {
     header("Location: mainStatus.php?msg=already_booked");
     exit();
 }
 
-// ── Check if booking window is open ───────────────────────────────────────────
-$windowRes = mysqli_query($conn, "
-    SELECT window_id, label, start_date, end_date
-    FROM booking_window
-    WHERE start_date <= CURDATE()
-    AND end_date   >= CURDATE()
-    ORDER BY start_date ASC
-");
+// Tempoh booking (booking window) yang sedang dibuka
 $activeWindows = [];
-while ($wRow = mysqli_fetch_assoc($windowRes)) {
-    $activeWindows[] = $wRow;
-}
-
-// Also fetch all future active windows so student knows upcoming dates
-$upcomingRes = mysqli_query($conn, "
-    SELECT label, start_date, end_date
-    FROM booking_window
-    WHERE start_date > CURDATE()
+$res = mysqli_query($conn, "
+    SELECT window_id, label, start_date, end_date FROM booking_window
+    WHERE start_date <= CURDATE() AND end_date >= CURDATE()
     ORDER BY start_date ASC
-    LIMIT 3
 ");
-$upcomingWindows = [];
-while ($uRow = mysqli_fetch_assoc($upcomingRes)) {
-    $upcomingWindows[] = $uRow;
+while ($row = mysqli_fetch_assoc($res)) {
+    $activeWindows[] = $row;
 }
-
 $bookingOpen = !empty($activeWindows);
 
-$genderQuery = mysqli_query($conn, "SELECT Gender FROM student WHERE Student_ID = '$studentIdEsc'");
-$studentGender = 'M';
-
-if ($genderQuery && mysqli_num_rows($genderQuery) > 0) {
-    $genderRow = mysqli_fetch_assoc($genderQuery);
-    $studentGender = $genderRow['Gender'];
-} else {
-    die("No student record found. Please log in again.");
+$upcomingWindows = [];
+$res = mysqli_query($conn, "
+    SELECT label, start_date, end_date FROM booking_window
+    WHERE start_date > CURDATE() ORDER BY start_date ASC LIMIT 3
+");
+while ($row = mysqli_fetch_assoc($res)) {
+    $upcomingWindows[] = $row;
 }
 
-$collegeQuery = "
-    SELECT rc.Residential_ID,
-        rc.Residential_Block,
-        rc.Gender_Type,
-        COALESCE(ss.Size, 0) AS Available_Space
-    FROM residential_college rc
-    LEFT JOIN storespace ss ON rc.Residential_ID = ss.Residential_ID
-    WHERE rc.Gender_Type = '$studentGender'
-";
-$collegeResult = mysqli_query($conn, $collegeQuery);
-
-if (!$collegeResult) {
-    die("College query failed: " . mysqli_error($conn));
+function dateInWindow($conn, $d)
+{
+    $s = mysqli_prepare($conn, "SELECT 1 FROM booking_window WHERE start_date <= ? AND end_date >= ? LIMIT 1");
+    mysqli_stmt_bind_param($s, "ss", $d, $d);
+    mysqli_stmt_execute($s);
+    mysqli_stmt_store_result($s);
+    $ok = mysqli_stmt_num_rows($s) > 0;
+    mysqli_stmt_close($s);
+    return $ok;
 }
 
+function validDate($d)
+{
+    $dt = DateTime::createFromFormat('Y-m-d', $d);
+    return $dt && $dt->format('Y-m-d') === $d;
+}
+
+// ───────────────────────── PROSES BOOKING ─────────────────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $student_id = $_SESSION['Student_ID'] ?? 'S001';
 
-    $residentialCollege = $_POST['residentialCollege'] ?? '';
-    $dropOffDate        = $_POST['dropOffDate'] ?? '';
-    $pickupDate         = $_POST['pickupDate'] ?? '';
-    $bookingPriority    = isset($_POST['emergency']) ? 'Y' : 'N';
-    $paymentStatus      = 'N';
+    if (!$bookingOpen) {
+        die("Booking is currently closed.");
+    }
 
-    $bigBagQty   = (int)($_POST['bigBagQty']   ?? 0);
-    $medBagQty   = (int)($_POST['medBagQty']   ?? 0);
-    $smallBagQty = (int)($_POST['smallBagQty'] ?? 0);
-    $largeLugQty = (int)($_POST['largeLugQty'] ?? 0);
-    $medLugQty   = (int)($_POST['medLugQty']   ?? 0);
-    $smallLugQty = (int)($_POST['smallLugQty'] ?? 0);
-    $bigBoxQty   = (int)($_POST['bigBoxQty']   ?? 0);
-    $medBoxQty   = (int)($_POST['medBoxQty']   ?? 0);
-    $smallBoxQty = (int)($_POST['smallBoxQty'] ?? 0);
-    $bucketQty   = (int)($_POST['bucketQty']   ?? 0);
-    $otherQty    = (int)($_POST['otherQty']    ?? 0);
+    $residential_id = (int)($_POST['residentialCollege'] ?? 0);
+    $dropOffDate    = $_POST['dropOffDate'] ?? '';
+    $pickupDate     = $_POST['pickupDate'] ?? '';
+    $bookingPriority = isset($_POST['emergency']) ? 'Y' : 'N';
+    $itemCategory    = isset($_POST['fragile']) ? 'Fragile' : 'Storage';
+    $paymentStatus   = 'N';
 
-    $totalItems = $bigBagQty + $medBagQty + $smallBagQty + $largeLugQty + $medLugQty
-                + $smallLugQty + $bigBoxQty + $medBoxQty + $smallBoxQty + $bucketQty + $otherQty;
+    // Kira jumlah barang & harga di server (bukan percaya browser)
+    $qty = [];
+    $totalItems = 0;
+    $totalPrice = 0.0;
+    foreach ($catalog as $field => $info) {
+        $q = max(0, (int)($_POST[$field] ?? 0));
+        $qty[$field] = $q;
+        $totalItems += $q;
+        $totalPrice += $q * $info[2];
+    }
+    if ($bookingPriority === 'Y') {
+        $totalPrice += EMERGENCY_FEE;
+    }
 
     if ($totalItems <= 0) {
         die("No items were submitted for this booking.");
     }
-
-    if ($totalItems > 3) {
-        die("Booking limit exceeded. You may only book a maximum of 3 items.");
+    if ($totalItems > MAX_ITEMS) {
+        die("Booking limit exceeded. Maximum " . MAX_ITEMS . " items per booking.");
     }
-
-    // ── Enforce working-hour rules server-side too (client JS can be bypassed) ──
-    if ($dropOffDate === date('Y-m-d') && date('H:i:s') > '11:00:00') {
-        die("Today's drop-off window (8:00 AM - 11:00 AM) has already closed. Please choose a later drop-off date.");
-    }
-    if ($pickupDate <= $dropOffDate) {
-        die("Invalid dates: pick-up date must be strictly after the drop-off date.");
-    }
-
-    $totalPrice =
-        ($bigBagQty   * 7.00) +
-        ($medBagQty   * 5.00) +
-        ($smallBagQty * 3.00) +
-        ($largeLugQty * 10.00) +
-        ($medLugQty   * 8.00) +
-        ($smallLugQty * 6.00) +
-        ($bigBoxQty   * 5.00) +
-        ($medBoxQty   * 3.00) +
-        ($smallBoxQty * 2.00) +
-        ($bucketQty   * 3.00) +
-        ($otherQty    * 5.00);
-
-    if ($bookingPriority === 'Y') {
-        $totalPrice += 10.00;
-    }
-
-    $studentIdEsc       = mysqli_real_escape_string($conn, $student_id);
-    $dropOffDateEsc     = mysqli_real_escape_string($conn, $dropOffDate);
-    $pickupDateEsc      = mysqli_real_escape_string($conn, $pickupDate);
-
-    $residential_id = (int)($_POST['residentialCollege'] ?? 0);
-
     if ($residential_id <= 0) {
-        die("Invalid residential college selection. Please go back and select a block.");
+        die("Please select a residential college.");
     }
 
-    $spaceResult = mysqli_query($conn, "SELECT Space_ID FROM storespace WHERE Residential_ID = $residential_id LIMIT 1");
-    if (!$spaceResult || mysqli_num_rows($spaceResult) === 0) {
-        die("No storage space available for this residential college.");
+    // Semak tarikh
+    $today = date('Y-m-d');
+    if (!validDate($dropOffDate) || !validDate($pickupDate)) {
+        die("Invalid date format.");
     }
-    $spaceRow = mysqli_fetch_assoc($spaceResult);
-    $space_id = $spaceRow['Space_ID'];
-
-    $staff_id = 1;
-
-    $sql_booking = "INSERT INTO booking (Booking_Date, DropOff_Date, Pickup_Date, Booking_Status, Booking_Priority, Staff_ID, Student_ID)
-                    VALUES (CURDATE(), '$dropOffDateEsc', '$pickupDateEsc', 'Pending', '$bookingPriority', $staff_id, '$studentIdEsc')";
-    if (!mysqli_query($conn, $sql_booking)) {
-        die("Booking insert failed: " . mysqli_error($conn));
+    if ($dropOffDate < $today || $pickupDate <= $dropOffDate) {
+        die("Invalid booking dates. Pick-up must be after drop-off.");
     }
-    $booking_id = mysqli_insert_id($conn);
-
-    $deductSpace = mysqli_prepare($conn, "UPDATE storespace SET Size = Size - ? WHERE Space_ID = ?");
-    mysqli_stmt_bind_param($deductSpace, "ii", $totalItems, $space_id);
-    mysqli_stmt_execute($deductSpace);
-    mysqli_stmt_close($deductSpace);
-
-    if (!mysqli_query($conn, "INSERT INTO payment (Payment_Method, Payment_Status, Payment_Date, Amount, Booking_ID)
-                            VALUES ('Online', '$paymentStatus', CURDATE(), $totalPrice, $booking_id)")) {
-        die("Payment insert failed: " . mysqli_error($conn));
+    if ($dropOffDate === $today && date('H:i:s') > '11:00:00') {
+        die("Today's drop-off window (8:00 AM - 11:00 AM) has closed. Please choose a later date.");
+    }
+    if (!dateInWindow($conn, $dropOffDate) || !dateInWindow($conn, $pickupDate)) {
+        die("Selected dates are outside the allowed booking period.");
     }
 
-        $items = [
-        ['name' => 'Big Bag',        'size' => 'L', 'qty' => $bigBagQty,   'price' => 7.00],
-        ['name' => 'Medium Bag',     'size' => 'M', 'qty' => $medBagQty,   'price' => 5.00],
-        ['name' => 'Small Bag',      'size' => 'S', 'qty' => $smallBagQty, 'price' => 3.00],
-        ['name' => 'Large Luggage',  'size' => 'L', 'qty' => $largeLugQty, 'price' => 10.00],
-        ['name' => 'Medium Luggage', 'size' => 'M', 'qty' => $medLugQty,   'price' => 8.00],
-        ['name' => 'Small Luggage',  'size' => 'S', 'qty' => $smallLugQty, 'price' => 6.00],
-        ['name' => 'Big Box',        'size' => 'L', 'qty' => $bigBoxQty,   'price' => 5.00],
-        ['name' => 'Medium Box',     'size' => 'M', 'qty' => $medBoxQty,   'price' => 3.00],
-        ['name' => 'Small Box',      'size' => 'S', 'qty' => $smallBoxQty, 'price' => 2.00],
-        ['name' => 'Bucket/Pail',    'size' => 'M', 'qty' => $bucketQty,   'price' => 3.00],
-        ['name' => 'Other',          'size' => 'M', 'qty' => $otherQty,    'price' => 5.00],
-    ];
+    // Kolej mesti sepadan dengan jantina pelajar
+    $stmt = mysqli_prepare($conn, "
+        SELECT ss.Space_ID, ss.Size
+        FROM storespace ss
+        JOIN residential_college rc ON rc.Residential_ID = ss.Residential_ID
+        WHERE ss.Residential_ID = ? AND rc.Gender_Type = ?
+        LIMIT 1
+    ");
+    mysqli_stmt_bind_param($stmt, "is", $residential_id, $studentGender);
+    mysqli_stmt_execute($stmt);
+    mysqli_stmt_bind_result($stmt, $space_id, $availableSpace);
+    if (!mysqli_stmt_fetch($stmt)) {
+        mysqli_stmt_close($stmt);
+        die("Invalid residential college selection.");
+    }
+    mysqli_stmt_close($stmt);
 
-    foreach ($items as $item) {
-        if ($item['qty'] > 0) {
-            $itemNameEsc = mysqli_real_escape_string($conn, $item['name']);
-            $itemSizeEsc = mysqli_real_escape_string($conn, $item['size']);
-            mysqli_query($conn, "INSERT INTO item (Item_Name, Item_Category, Item_Size, Quantity, Price, Space_ID, Booking_ID)
-                                VALUES ('$itemNameEsc', 'Storage', '$itemSizeEsc', " . $item['qty'] . ", " . $item['price'] . ", $space_id, $booking_id)");
+    if ($totalItems > $availableSpace) {
+        die("Insufficient storage capacity.");
+    }
+
+    // Staff: ambil staff pertama yang wujud
+    $r = mysqli_query($conn, "SELECT MIN(Staff_ID) AS s FROM staff");
+    $staff_id = (int)mysqli_fetch_assoc($r)['s'];
+    if ($staff_id <= 0) {
+        die("No staff available. Please contact admin.");
+    }
+
+    mysqli_begin_transaction($conn);
+
+    try {
+        // 1) Booking
+        $stmt = mysqli_prepare($conn, "
+            INSERT INTO booking
+            (Booking_Date, DropOff_Date, Pickup_Date, Booking_Status, Booking_Priority, Staff_ID, Student_ID)
+            VALUES (?, ?, ?, 'Pending', ?, ?, ?)
+        ");
+        mysqli_stmt_bind_param($stmt, "ssssis", $today, $dropOffDate, $pickupDate, $bookingPriority, $staff_id, $student_id);
+        if (!mysqli_stmt_execute($stmt)) {
+            throw new Exception("Could not save booking.");
         }
+        $booking_id = mysqli_insert_id($conn);
+        mysqli_stmt_close($stmt);
+
+        // 2) Tolak ruang simpanan (atomik: gagal kalau tak cukup)
+        $stmt = mysqli_prepare($conn, "UPDATE storespace SET Size = Size - ? WHERE Space_ID = ? AND Size >= ?");
+        mysqli_stmt_bind_param($stmt, "iii", $totalItems, $space_id, $totalItems);
+        mysqli_stmt_execute($stmt);
+        if (mysqli_stmt_affected_rows($stmt) !== 1) {
+            throw new Exception("Insufficient storage capacity.");
+        }
+        mysqli_stmt_close($stmt);
+
+        // 3) Payment
+        $stmt = mysqli_prepare($conn, "
+            INSERT INTO payment (Payment_Method, Payment_Status, Payment_Date, Amount, Booking_ID)
+            VALUES ('Online', ?, CURDATE(), ?, ?)
+        ");
+        mysqli_stmt_bind_param($stmt, "sdi", $paymentStatus, $totalPrice, $booking_id);
+        if (!mysqli_stmt_execute($stmt)) {
+            throw new Exception("Could not save payment.");
+        }
+        mysqli_stmt_close($stmt);
+
+        // 4) Item (harga sebenar + kategori Fragile/Storage)
+        $stmt = mysqli_prepare($conn, "
+            INSERT INTO item (Item_Name, Item_Category, Item_Size, Quantity, Price, Space_ID, Booking_ID)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ");
+        foreach ($catalog as $field => $info) {
+            if ($qty[$field] > 0) {
+                $itemName  = $info[0];
+                $itemSize  = $info[1];
+                $itemQty   = $qty[$field];
+                $itemPrice = $info[2];
+                mysqli_stmt_bind_param($stmt, "sssidii", $itemName, $itemCategory, $itemSize, $itemQty, $itemPrice, $space_id, $booking_id);
+                if (!mysqli_stmt_execute($stmt)) {
+                    throw new Exception("Could not save items.");
+                }
+            }
+        }
+        mysqli_stmt_close($stmt);
+
+        mysqli_commit($conn);
+
+    } catch (Exception $e) {
+        mysqli_rollback($conn);
+        die("Booking failed: " . htmlspecialchars($e->getMessage()));
     }
 
     mysqli_close($conn);
 
+    $amount = number_format($totalPrice, 2, '.', '');
     echo "<h2>Booking Successful!</h2>";
-    echo "<meta http-equiv='refresh' content='3;URL=payment.php?booking_id=" . $booking_id . "&amount=" . $totalPrice . "'>";
+    echo "<p>Your booking has been confirmed. Redirecting to payment...</p>";
+    echo "<meta http-equiv='refresh' content='3;URL=payment.php?booking_id=" . (int)$booking_id . "&amount=" . $amount . "'>";
     exit();
 }
 
+// ───────────────────────── DATA UNTUK PAPARAN ─────────────────────────
+$genderEsc = mysqli_real_escape_string($conn, $studentGender);
+$collegeResult = mysqli_query($conn, "
+    SELECT rc.Residential_ID, rc.Residential_Block,
+           COALESCE(ss.Size, 0) AS Available_Space
+    FROM residential_college rc
+    LEFT JOIN storespace ss ON rc.Residential_ID = ss.Residential_ID
+    WHERE rc.Gender_Type = '$genderEsc'
+");
+if (!$collegeResult) {
+    die("Could not load colleges.");
+}
+
+$jsPrices = [];
+foreach ($catalog as $field => $info) {
+    $jsPrices[$field] = $info[2];
+}
+$jsWindows = array_map(function ($w) {
+    return ['start' => $w['start_date'], 'end' => $w['end_date']];
+}, $activeWindows);
+
 mysqli_close($conn);
 ?>
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VaulteM - Booking Form</title>
-    <link rel="icon" type="image/x-icon" href="vaultemLogo.ico">
-    <link rel="stylesheet" href="mobile.css" type="text/css">
-    <style>
-        * {
-            font-family: 'Inter', sans-serif;
-            box-sizing: border-box;
-        }
-
-        body {
-            background-color: #E8E9DE;
-            margin: 0;
-            padding: 20px 40px 160px 40px;
-        }
-
-        .leftContainer {
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            gap: 60px;
-            flex-wrap: wrap;
-        }
-
-        #formLayout {
-            color: #241253;
-            flex: 1.3;
-            min-width: 500px;
-        }
-
-        h1 {
-            font-size: 2.2rem;
-            margin-top: 0;
-            margin-bottom: 25px;
-            font-weight: bold;
-        }
-
-        h3 {
-            font-size: 1.2rem;
-            margin-bottom: 20px;
-        }
-
-        h2 {
-            color: #241253;
-            font-size: 1.2rem;
-            margin-top: 0;
-            margin-bottom: 15px;
-        }
-
-        .collegeGrid {
-            display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            gap: 15px;
-            margin-bottom: 40px;
-        }
-
-        .collegeCard {
-            background-color: #241253;
-            color: white;
-            border-radius: 20px;
-            padding: 20px 15px;
-            text-align: center;
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            align-items: center;
-            min-height: 160px;
-        }
-
-        .collegeCard h3 {
-            margin: 0;
-            font-size: 1.1rem;
-            font-weight: normal;
-            line-height: 1.3;
-        }
-
-        .collegeCard p {
-            margin: 10px 0;
-            font-size: 0.85rem;
-            color: #d1cbdc;
-        }
-
-        .selectBtn {
-            background-color: #ffffff;
-            color: #241253;
-            border: none;
-            border-radius: 25px;
-            padding: 8px 25px;
-            font-weight: bold;
-            cursor: pointer;
-            font-size: 0.9rem;
-            width: 80%;
-        }
-
-        .selectBtn:disabled,
-        .selectBtn.full {
-            background-color: #888888 !important;
-            color: #cccccc !important;
-            cursor: not-allowed !important;
-            transform: none !important;
-        }
-
-        .selectCollege {
-            background-color: #4CAF50;
-            color: white;
-        }
-
-        .dateContainer {
-            display: flex;
-            gap: 60px;
-            align-items: flex-start;
-            margin-top: 20px;
-        }
-
-        .dateSection {
-            flex: 1;
-        }
-
-        .dropOffRow, .pickupRow {
-            display: flex;
-            gap: 15px;
-        }
-
-        .selectWrapper {
-            display: flex;
-            flex-direction: column;
-            align-items: flex-start;
-        }
-
-        .dropOffRow select, .pickupRow select {
-            background-color: #241253;
-            color: white;
-            border: none;
-            border-radius: 20px;
-            padding: 12px 25px;
-            font-size: 1rem;
-            cursor: pointer;
-            min-width: 100px;
-            appearance: none;
-            -webkit-appearance: none;
-            background-image: url("data:image/svg+xml;utf8,<svg fill='white' height='24' viewBox='0 0 24 24' width='24' xmlns='http://www.w3.org/2000/svg'><path d='M7 10l5 5 5-5z'/></svg>");
-            background-repeat: no-repeat;
-            background-position: right 12px center;
-            padding-right: 40px;
-        }
-
-        .selectWrapper span {
-            color: #7a6e93;
-            font-size: 0.75rem;
-            margin-top: 6px;
-        }
-
-        #itemDetailsContainer {
-            flex: 1;
-            min-width: 400px;
-            color: #241253;
-            margin-top: 75px;
-        }
-
-        .detailsHeader {
-            display: flex;
-            justify-content: space-between;
-            margin-bottom: 35px;
-            font-weight: bold;
-            font-size: 1.2rem;
-        }
-
-        .itemRow {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 35px;
-            font-size: 1.1rem;
-        }
-
-        .itemLeft {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-            width: 65%;
-        }
-
-        .itemPrice {
-            font-size: 1rem;
-            color: #7a6e93;
-            font-weight: normal;
-        }
-
-        .bagOption .itemPrice {
-            color: #c9c3d8;
-            font-size: 0.74rem;
-            margin-left: 6px;
-        }
-
-        .chooseBtn {
-            background-color: #241253;
-            border: none;
-            border-radius: 25px;
-            color: #f1f0ea;
-            font-size: 1rem;
-            cursor: pointer;
-            padding: 10px 25px;
-            min-width: 110px;
-            text-align: center;
-        }
-
-        .bagDropdown {
-            background-color: #241253;
-            border-radius: 20px;
-            padding: 0px 20px;
-            width: 100%;
-            max-height: 0;
-            opacity: 0;
-            overflow: hidden;
-            transition: all 0.4s ease;
-        }
-
-        .bagDropdown.show {
-            padding: 15px 20px;
-            max-height: 500px;
-            opacity: 1;
-            margin-top: 10px;
-        }
-
-        .bagOption {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            color: white;
-            margin-bottom: 15px;
-            gap: 12px;
-        }
-
-        .bagOption:last-child {
-            margin-bottom: 0;
-        }
-
-        .bagOption input[type="number"] {
-            width: 70px;
-            border: none;
-            border-radius: 15px;
-            padding: 6px 10px;
-            text-align: center;
-            background-color: #E8E9DE;
-            color: #241253;
-        }
-
-        .bagOption label {
-            display: flex;
-            align-items: center;
-            gap: 6px;
-            font-size: 0.8rem;
-            cursor: pointer;
-        }
-
-        #bucketInput, #otherQty {
-            border-radius: 25px;
-            border: 1px solid #241253;
-            width: 110px;
-            padding: 10px;
-            background-color: #ffffff;
-            color: #241253;
-            text-align: center;
-            font-size: 1rem;
-        }
-
-        .sizeGuideLink {
-            margin-top: -15px;
-            margin-bottom: 30px;
-            text-align: right;
-        }
-
-        #sizeGuideBtn {
-            background-color: #241253;
-            color: #f1f0ea;
-            border: none;
-            border-radius: 25px;
-            padding: 10px 25px;
-            font-size: 1rem;
-            cursor: pointer;
-        }
-
-        #sizeGuideBtn:hover {
-            background-color: #3a1e7a;
-        }
-
-        .feeFooter {
-            position: fixed;
-            bottom: 0;
-            left: 0;
-            right: 0;
-            background-color: #241253;
-            color: white;
-            border-top-left-radius: 30px;
-            border-top-right-radius: 30px;
-            padding: 25px 60px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            z-index: 20;
-        }
-
-        .feeText {
-            font-size: 1.8rem;
-            font-weight: bold;
-        }
-
-        .priceAmt {
-            margin-left: 15px;
-        }
-
-        .rightFooterSection {
-            display: flex;
-            align-items: center;
-            gap: 40px;
-        }
-
-        .emergencySection {
-            display: flex;
-            align-items: center;
-            background-color: rgba(255, 255, 255, 0.12);
-            padding: 10px 25px;
-            border-radius: 25px;
-        }
-
-        .emergencySection label {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            cursor: pointer;
-            font-size: 1.05rem;
-        }
-
-        .emergencySection input {
-            width: 18px;
-            height: 18px;
-            cursor: pointer;
-        }
-
-        .emergencyNote {
-            margin-left: 10px;
-            font-size: 0.9rem;
-            color: #ff0000e0;
-            font-weight: bold;
-        }
-
-        .submitBtn {
-            background-color: #E8E9DE;
-            color: #241253;
-            border: none;
-            border-radius: 25px;
-            padding: 12px 45px;
-            font-size: 1.1rem;
-            font-weight: bold;
-            cursor: pointer;
-        }
-
-        .submitBtn:hover {
-            background-color: #969696;
-            cursor: pointer;
-            transform: translateY(-2px);
-        }
-
-        #backBtn {
-            background-color: #bb3d3d;
-            color: #E8E9DE;
-            border: none;
-            border-radius: 25px;
-            padding: 12px 45px;
-            font-size: 1.1rem;
-            font-weight: bold;
-            cursor: pointer;
-        }
-
-        #backBtn:hover {
-            background-color: #a03333;
-            cursor: pointer;
-            transform: translateY(-2px);
-        }
-
-        .selectBtn:hover {
-            background-color: #969696;
-            cursor: pointer;
-            transform: translateY(-2px);
-        }
-
-        @media (max-width: 1024px) {
-            .leftContainer {
-                flex-direction: column;
-            }
-            #formLayout, #itemDetailsContainer {
-                width: 100%;
-                min-width: unset;
-            }
-            .collegeGrid {
-                grid-template-columns: repeat(2, 1fr);
-            }
-        }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VaulteM - Booking Form</title>
+<link rel="icon" type="image/x-icon" href="vaultemLogo.ico">
+<link rel="stylesheet" href="mobile.css" type="text/css">
+<style>
+* { font-family: 'Courier New', Courier, monospace; box-sizing: border-box; }
+body { background-color: #E8E9DE; margin: 0; padding: 20px 40px 160px 40px; }
+.leftContainer { display: flex; justify-content: space-between; align-items: flex-start; gap: 60px; flex-wrap: wrap; }
+#formLayout { color: #241253; flex: 1.3; min-width: 500px; }
+h1 { font-size: 2.2rem; margin-top: 0; margin-bottom: 25px; color: #241253; }
+h3 { font-size: 1.2rem; margin-bottom: 20px; }
+h2 { color: #241253; font-size: 1.2rem; margin-top: 0; margin-bottom: 15px; }
+.collegeGrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 40px; }
+.collegeCard { background-color: #241253; color: white; border-radius: 20px; padding: 20px 15px; text-align: center; display: flex; flex-direction: column; justify-content: space-between; align-items: center; min-height: 160px; }
+.collegeCard h3 { margin: 0; font-size: 1.4rem; font-weight: normal; line-height: 1.3; }
+.collegeCard p { margin: 10px 0; font-size: 1rem; color: #d1cbdc; }
+.selectBtn { background-color: #ffffff; color: #241253; border: none; border-radius: 25px; padding: 8px 25px; font-weight: bold; cursor: pointer; font-size: 0.9rem; width: 80%; }
+.selectBtn:disabled, .selectBtn.full { background-color: #888888 !important; color: #cccccc !important; cursor: not-allowed !important; }
+.selectCollege { background-color: #4CAF50 !important; color: white !important; }
+.dateContainer { display: flex; gap: 40px; align-items: flex-start; margin-top: 20px; }
+.dateSection { flex: 1; }
+.dateSection input[type="date"] { background-color: #241253; color: white; border: none; border-radius: 20px; padding: 12px 15px; font-size: 1rem; width: 100%; max-width: 250px; cursor: pointer; }
+.dateSection input[type="date"]::-webkit-calendar-picker-indicator { cursor: pointer; filter: invert(1); }
+#itemDetailsContainer { flex: 1; min-width: 400px; color: #241253; margin-top: 75px; }
+.detailsHeader { display: flex; justify-content: space-between; margin-bottom: 35px; font-weight: bold; font-size: 1.4rem; }
+.itemRow { display: flex; justify-content: space-between; align-items: center; margin-bottom: 35px; font-size: 1.2rem; }
+.itemLeft { display: flex; flex-direction: column; gap: 4px; width: 65%; }
+.itemPrice { font-size: 1.05rem; color: #7a6e93; font-weight: normal; }
+.bagDropdown { background-color: #241253; border-radius: 20px; padding: 0 20px; width: 100%; max-height: 0; opacity: 0; overflow: hidden; transition: all 0.4s ease; }
+.bagDropdown.show { padding: 15px 20px; max-height: 500px; opacity: 1; margin-top: 10px; }
+.bagOption { display: flex; font-size: 1rem; justify-content: space-between; align-items: center; color: white; margin-bottom: 15px; gap: 12px; }
+.bagOption:last-child { margin-bottom: 0; }
+.bagOption input[type="number"] { width: 70px; border: none; border-radius: 15px; padding: 6px 10px; text-align: center; background-color: #E8E9DE; color: #241253; }
+#bucketQty, #otherQty { border-radius: 25px; border: 1px solid #241253; width: 110px; padding: 10px; background-color: white; color: #241253; text-align: center; font-size: 1rem; }
+.chooseBtn { background-color: #241253; border: none; border-radius: 25px; color: #f1f0ea; font-size: 1rem; cursor: pointer; padding: 10px 25px; min-width: 110px; }
+.fragileBox { display: flex; gap: 10px; align-items: center; cursor: pointer; background: #fff3cd; border: 1px solid #e0c36a; border-radius: 15px; padding: 12px 16px; font-size: 1rem; margin-bottom: 25px; }
+.fragileBox input { width: 18px; height: 18px; }
+.sizeGuideBtn { background-color: #241253; color: #f1f0ea; border: none; border-radius: 25px; padding: 10px 25px; font-size: 1rem; cursor: pointer; }
+.feeFooter { position: fixed; bottom: 0; left: 0; right: 0; background-color: #241253; color: white; border-top-left-radius: 30px; border-top-right-radius: 30px; padding: 25px 60px; display: flex; justify-content: space-between; align-items: center; z-index: 20; }
+.feeText { font-size: 2rem; font-weight: bold; }
+.priceAmt { margin-left: 15px; }
+.rightFooterSection { display: flex; align-items: center; gap: 25px; }
+.emergencySection { display: flex; align-items: center; background-color: rgba(255,255,255,0.12); padding: 10px 25px; border-radius: 25px; }
+.emergencySection label { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 1.2rem; }
+.emergencySection input { width: 18px; height: 18px; }
+.emergencyNote { margin-left: 10px; font-size: 1rem; color: #ff0000e0; font-weight: bold; }
+.submitBtn, #backBtn { border: none; border-radius: 25px; padding: 12px 35px; font-size: 1.1rem; font-weight: bold; cursor: pointer; }
+.submitBtn { background-color: #E8E9DE; color: #241253; }
+#backBtn { background-color: #bb3d3d; color: #E8E9DE; }
+.closedBox { max-width: 560px; margin: 80px auto; background: #241253; color: #E8E9DE; border-radius: 20px; padding: 35px; }
+.closedBox a { display: inline-block; background: #E8E9DE; color: #241253; padding: 12px 28px; border-radius: 20px; font-weight: bold; text-decoration: none; margin-top: 15px; }
+@media (max-width: 1024px) {
+    body { padding: 20px 20px 200px; }
+    .leftContainer { flex-direction: column; }
+    #formLayout, #itemDetailsContainer { width: 100%; min-width: unset; }
+    .collegeGrid { grid-template-columns: repeat(2, 1fr); }
+    .feeFooter { padding: 15px 20px; flex-wrap: wrap; gap: 15px; }
+    .rightFooterSection { flex-wrap: wrap; gap: 10px; }
+}
+</style>
 </head>
-
 <body>
 
 <?php if (!$bookingOpen): ?>
-<!-- ── Booking Closed Screen ── -->
-<div style="display:flex; height:100vh; width:100vw; overflow:hidden;">
-    <div class="leftcontainer">
-        <header>
-            <h1 onclick="window.location.href='mainStatus.php'" style="cursor:pointer;">VaulteM</h1>
-        </header>
+
+<div class="closedBox">
+    <h2 style="color:#E8E9DE;">Booking Unavailable</h2>
+    <p>Student bookings are currently closed. The form is only available during periods set by staff.</p>
+    <?php foreach ($upcomingWindows as $uw): ?>
+        <p>
+            <strong><?php echo htmlspecialchars($uw['label']); ?></strong><br>
+            <?php echo date('d M Y', strtotime($uw['start_date'])); ?> -
+            <?php echo date('d M Y', strtotime($uw['end_date'])); ?>
+        </p>
+    <?php endforeach; ?>
+    <a href="mainStatus.php">Back to Dashboard</a>
+</div>
+
+<?php else: ?>
+
+<form id="bookingForm" method="POST" action="<?php echo htmlspecialchars($_SERVER['PHP_SELF']); ?>" onsubmit="return submitBooking()">
+
+<div class="leftContainer">
+
+<div id="formLayout">
+    <h1>Booking Form</h1>
+    <h3>Residential College</h3>
+
+    <div class="collegeGrid">
+    <?php if (mysqli_num_rows($collegeResult) > 0): ?>
+        <?php while ($college = mysqli_fetch_assoc($collegeResult)): ?>
+        <div class="collegeCard" data-space="<?php echo (int)$college['Available_Space']; ?>">
+            <h3><?php echo htmlspecialchars($college['Residential_Block']); ?></h3>
+            <p>Space : <span><?php echo (int)$college['Available_Space']; ?></span> unit</p>
+            <button type="button" class="selectBtn"
+                    data-id="<?php echo (int)$college['Residential_ID']; ?>">Select</button>
+        </div>
+        <?php endwhile; ?>
+    <?php else: ?>
+        <p style="color:red;">No residential colleges available.</p>
+    <?php endif; ?>
     </div>
-    <div class="rightcontainer" style="justify-content:center; padding:50px;">
-        <div style="max-width:500px;">
-            <h2 style="color:#E8E9DE; margin-bottom:10px;">Booking Unavailable</h2>
-            <p style="color:rgba(232,233,222,0.7); margin-bottom:24px; line-height:1.6;">
-                Student bookings are currently closed. The booking form is only available during scheduled periods set by staff.
-            </p>
 
-            <?php if (!empty($upcomingWindows)): ?>
-            <div style="background:rgba(124,92,252,0.12); border:1px solid rgba(124,92,252,0.3); border-radius:14px; padding:16px 18px; margin-bottom:20px;">
-                <p style="font-size:0.78rem; text-transform:uppercase; letter-spacing:0.5px; color:#b084ff; margin-bottom:10px; font-weight:700;">Upcoming Booking Periods</p>
-                <?php foreach ($upcomingWindows as $uw): ?>
-                <p style="font-size:0.88rem; color:#E8E9DE; margin:6px 0;">
-                    <strong><?php echo htmlspecialchars($uw['label']); ?></strong><br>
-                    <span style="color:rgba(232,233,222,0.6); font-size:0.82rem;">
-                        <?php echo date('d M Y', strtotime($uw['start_date'])); ?> — <?php echo date('d M Y', strtotime($uw['end_date'])); ?>
-                    </span>
-                </p>
-                <?php endforeach; ?>
-            </div>
-            <?php endif; ?>
+    <input type="hidden" id="residentialCollege" name="residentialCollege">
 
-            <a href="mainStatus.php" style="display:inline-block; background:#E8E9DE; color:#241253; padding:12px 28px; border-radius:20px; font-weight:bold; text-decoration:none; font-size:0.9rem;">
-                Back to Dashboard
-            </a>
+    <div class="dateContainer">
+        <div class="dateSection">
+            <h2>Drop-off Date</h2>
+            <input type="date" id="dropOffDatePicker" required>
+        </div>
+        <div class="dateSection">
+            <h2>Pickup Date</h2>
+            <input type="date" id="pickupDatePicker" required>
         </div>
     </div>
 </div>
-<?php else: ?>
 
-    <form id="bookingForm" method="POST" action="<?php echo htmlspecialchars($_SERVER['PHP_SELF']); ?>" onsubmit="return submitBooking()">
+<div id="itemDetailsContainer">
+    <div class="detailsHeader">
+        <span>Item details</span>
+        <span>Quantity / Options</span>
+    </div>
 
-        <div class="leftContainer">
+    <p id="itemLimitReminder" style="color:#e74c3c;font-size:1rem;margin:-20px 0 20px 0;">
+        * Maximum <?php echo MAX_ITEMS; ?> items per booking.
+    </p>
 
-            <div id="formLayout">
-                <h1>Booking Form</h1>
-                <h3>Residential College</h3>
-
-                <div class="collegeGrid">
-                    <?php
-                    if ($collegeResult && mysqli_num_rows($collegeResult) > 0) {
-                        while ($college = mysqli_fetch_assoc($collegeResult)) {
-                            $collegeName    = $college['Residential_Block'];
-                            $availableSpace = $college['Available_Space'];
-                            ?>
-                            <div class="collegeCard" data-space="<?php echo (int)$availableSpace; ?>">
-                                <h3><?php echo htmlspecialchars($collegeName); ?></h3>
-                                <p>Space : <span><?php echo (int)$availableSpace; ?></span> unit</p>
-                                <button type="button" class="selectBtn"
-                                    onclick="selectCollege(this, '<?php echo htmlspecialchars($collegeName); ?>', <?php echo (int)$availableSpace; ?>, <?php echo $college['Residential_ID']; ?>)">
-                                    Select
-                                </button>
-                            </div>
-                            <?php
-                        }
-                    } else {
-                        echo "<p style='color: red;'>No residential colleges available for your gender.</p>";
-                    }
-                    ?>
-                </div>
-
-                <input type="hidden" id="residentialCollege" name="residentialCollege" value="">
-
-                <div class="dateContainer">
-                    <div class="dateSection">
-                        <h2>Drop-off <span id="currentYear"></span></h2>
-                        <div class="dropOffRow">
-                            <div class="selectWrapper">
-                                <select id="dropOffDay" name="dropOffDay"></select>
-                                <span>Day of month</span>
-                            </div>
-                            <div class="selectWrapper">
-                                <select id="dropOffMonth" name="dropOffMonth"></select>
-                                <span>Month</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="dateSection">
-                        <h2>Pickup date</h2>
-                        <div class="pickupRow">
-                            <div class="selectWrapper">
-                                <select id="pickupDay" name="pickupDay"></select>
-                                <span>Day of month</span>
-                            </div>
-                            <div class="selectWrapper">
-                                <select id="pickupMonth" name="pickupMonth"></select>
-                                <span>Month</span>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div id="itemDetailsContainer">
-                <div class="detailsHeader">
-                    <span>Item details</span>
-                    <span>Quantity / Options</span>
-                </div>
-                <p id="itemLimitReminder" style="color: #e74c3c; font-size: 0.85rem; margin: -20px 0 20px 0;">
-                    * Maximum 3 items per booking.
-                </p>
-
-                <!-- Bag -->
-                <div class="itemRow">
-                    <div class="itemLeft">
-                        <span>Bag</span>
-                        <span class="itemPrice">Big RM7 | Medium RM5 | Small RM3</span>
-                        <div class="bagDropdown" id="bagDropdown">
-                            <div class="bagOption">
-                                <span>Big Bag <span class="itemPrice">RM 7.00</span></span>
-                                <input type="number" id="bigBagQty" name="bigBagQty" value="0" min="0" max="3" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                            <div class="bagOption">
-                                <span>Medium Bag <span class="itemPrice">RM 5.00</span></span>
-                                <input type="number" id="medBagQty" name="medBagQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                            <div class="bagOption">
-                                <span>Small Bag <span class="itemPrice">RM 3.00</span></span>
-                                <input type="number" id="smallBagQty" name="smallBagQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                        </div>
-                    </div>
-                    <button type="button" class="chooseBtn" data-target="bagDropdown">Choose &#9660;</button>
-                </div>
-
-                <!-- Luggage -->
-                <div class="itemRow">
-                    <div class="itemLeft">
-                        <span>Luggage</span>
-                        <span class="itemPrice">Large RM10 | Medium RM8 | Small RM6</span>
-                        <div class="bagDropdown" id="luggageDropdown">
-                            <div class="bagOption">
-                                <span>Large Luggage <span class="itemPrice">RM 10.00</span></span>
-                                <input type="number" id="largeLugQty" name="largeLugQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                            <div class="bagOption">
-                                <span>Medium Luggage <span class="itemPrice">RM 8.00</span></span>
-                                <input type="number" id="medLugQty" name="medLugQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                            <div class="bagOption">
-                                <span>Small Luggage <span class="itemPrice">RM 6.00</span></span>
-                                <input type="number" id="smallLugQty" name="smallLugQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                        </div>
-                    </div>
-                    <button type="button" class="chooseBtn" data-target="luggageDropdown">Choose &#9660;</button>
-                </div>
-
-                <!-- Box -->
-                <div class="itemRow">
-                    <div class="itemLeft">
-                        <span>Box</span>
-                        <span class="itemPrice">Big RM5 | Medium RM3 | Small RM2</span>
-                        <div class="bagDropdown" id="boxDropdown">
-                            <div class="bagOption">
-                                <span>Big Box <span class="itemPrice">RM 5.00</span></span>
-                                <input type="number" id="bigBoxQty" name="bigBoxQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                            <div class="bagOption">
-                                <span>Medium Box <span class="itemPrice">RM 3.00</span></span>
-                                <input type="number" id="medBoxQty" name="medBoxQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                            <div class="bagOption">
-                                <span>Small Box <span class="itemPrice">RM 2.00</span></span>
-                                <input type="number" id="smallBoxQty" name="smallBoxQty" value="0" min="0" max="3" oninput="calculateTotal(); checkItemLimit()">
-                            </div>
-                        </div>
-                    </div>
-                    <button type="button" class="chooseBtn" data-target="boxDropdown">Choose &#9660;</button>
-                </div>
-
-                <!-- Bucket/Pail -->
-                <div class="itemRow">
-                    <div class="itemLeft">
-                        <span>Bucket/Pail</span>
-                        <span class="itemPrice">RM 3.00 / item</span>
-                    </div>
-                    <input id="bucketInput" type="number" name="bucketQty" min="0" max="3" value="0" oninput="calculateTotal(); checkItemLimit()">
-                </div>
-
-                <!-- Others -->
-                <div class="itemRow">
-                    <div class="itemLeft">
-                        <span>Others</span>
-                        <span class="itemPrice">RM 5.00 / item</span>
-                    </div>
-                    <input id="otherQty" type="number" name="otherQty" min="0" max="3" value="0" oninput="calculateTotal(); checkItemLimit()">
-                </div>
-
-                <!-- View size guide -->
-                <div class="sizeGuideLink">
-                    <button type="button" id="sizeGuideBtn" onclick="window.open('size.php', '_blank')">View size guide &#8594;</button>
-                </div>
-
-                <input type="hidden" id="dropOffDate" name="dropOffDate" value="">
-                <input type="hidden" id="pickupDate" name="pickupDate" value="">
-                <input type="hidden" id="emergency" name="emergency" value="">
-            </div>
-
-        </div>
-
-        <div class="feeFooter">
-            <div class="feeText">
-                Total Fee RM <span class="priceAmt" id="totalPrice">0.00</span>
-            </div>
-
-            <div class="rightFooterSection">
-                <div class="emergencySection">
-                    <label>
-                        <input type="checkbox" id="emergencyCheckbox" onchange="calculateTotal(); checkItemLimit()">
-                        <span>Emergency</span>
-                    </label>
-                    <span class="emergencyNote">(+ RM10 for Emergency Booking)</span>
-                </div>
-                <button type="button" id="backBtn" onclick="window.location.href='mainStatus.php'">Cancel</button>
-                <button type="submit" class="submitBtn">Submit</button>
-            </div>
-        </div>
-    </form>
-
-    <script>
-        localStorage.removeItem('collegeSpaces');
-        let collegeSpaces = {};
-        let selectedCollegeName = "";
-
-        document.addEventListener('DOMContentLoaded', function () {
-            document.querySelectorAll('.collegeCard').forEach(function (card) {
-                let name  = card.querySelector('h3').textContent.trim();
-                let space = parseInt(card.getAttribute('data-space')) || 0;
-                collegeSpaces[name] = space;
-
-                if (space <= 0) {
-                    let btn = card.querySelector('.selectBtn');
-                    btn.textContent = "Full";
-                    btn.disabled = true;
-                    btn.classList.add('full');
+    <?php foreach ($groups as $groupName => $g): ?>
+    <div class="itemRow">
+        <div class="itemLeft">
+            <span><?php echo $groupName; ?></span>
+            <span class="itemPrice">
+                <?php
+                $parts = [];
+                foreach ($g[1] as $f) {
+                    $parts[] = $catalog[$f][0] . ' RM' . (int)$catalog[$f][2];
                 }
-            });
+                echo htmlspecialchars(implode(' | ', $parts));
+                ?>
+            </span>
+            <div class="bagDropdown" id="<?php echo $g[0]; ?>">
+                <?php foreach ($g[1] as $f): ?>
+                <div class="bagOption">
+                    <span><?php echo htmlspecialchars($catalog[$f][0]); ?> RM<?php echo number_format($catalog[$f][2], 2); ?></span>
+                    <input type="number" id="<?php echo $f; ?>" name="<?php echo $f; ?>"
+                           value="0" min="0" max="<?php echo MAX_ITEMS; ?>"
+                           oninput="calculateTotal(); checkItemLimit()">
+                </div>
+                <?php endforeach; ?>
+            </div>
+        </div>
+        <button type="button" class="chooseBtn" data-target="<?php echo $g[0]; ?>">Choose &#9660;</button>
+    </div>
+    <?php endforeach; ?>
 
-            initDates();
-            initDropdowns();
+    <div class="itemRow">
+        <div class="itemLeft">
+            <span>Bucket/Pail</span>
+            <span class="itemPrice">RM<?php echo number_format($catalog['bucketQty'][2], 2); ?> / item</span>
+        </div>
+        <input id="bucketQty" type="number" name="bucketQty" min="0" max="<?php echo MAX_ITEMS; ?>" value="0"
+               oninput="calculateTotal(); checkItemLimit()">
+    </div>
+
+    <div class="itemRow">
+        <div class="itemLeft">
+            <span>Others</span>
+            <span class="itemPrice">RM<?php echo number_format($catalog['otherQty'][2], 2); ?> / item</span>
+        </div>
+        <input id="otherQty" type="number" name="otherQty" min="0" max="<?php echo MAX_ITEMS; ?>" value="0"
+               oninput="calculateTotal(); checkItemLimit()">
+    </div>
+
+    <label class="fragileBox">
+        <input type="checkbox" name="fragile" value="1">
+        <span>My items contain fragile items (handle with care)</span>
+    </label>
+
+    <div style="text-align:right; margin-bottom:30px;">
+        <button type="button" class="sizeGuideBtn" onclick="window.open('size.php', '_blank')">View size guide &#8594;</button>
+    </div>
+
+    <input type="hidden" id="dropOffDate" name="dropOffDate">
+    <input type="hidden" id="pickupDate" name="pickupDate">
+    <input type="hidden" id="emergency" name="emergency">
+</div>
+
+</div>
+
+<div class="feeFooter">
+    <div class="feeText">
+        Total Fee RM <span class="priceAmt" id="totalPrice">0.00</span>
+    </div>
+    <div class="rightFooterSection">
+        <div class="emergencySection">
+            <label>
+                <input type="checkbox" id="emergencyCheckbox" onchange="calculateTotal()">
+                <span>Emergency</span>
+            </label>
+            <span class="emergencyNote">(+ RM<?php echo (int)EMERGENCY_FEE; ?> for Emergency Booking)</span>
+        </div>
+        <button type="button" id="backBtn" onclick="window.location.href='mainStatus.php'">Cancel</button>
+        <button type="submit" class="submitBtn">Submit</button>
+    </div>
+</div>
+
+</form>
+
+<script>
+const PRICES        = <?php echo json_encode($jsPrices); ?>;
+const WINDOWS       = <?php echo json_encode($jsWindows); ?>;
+const EMERGENCY_FEE = <?php echo json_encode(EMERGENCY_FEE); ?>;
+const MAX_ITEMS     = <?php echo (int)MAX_ITEMS; ?>;
+const FIELDS        = Object.keys(PRICES);
+
+let collegeSpaces = {};
+let selectedCollegeName = "";
+
+const pad = n => String(n).padStart(2, '0');
+const fmtDate = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+
+function addDays(str, n) {
+    const d = new Date(str + 'T00:00:00');
+    d.setDate(d.getDate() + n);
+    return fmtDate(d);
+}
+
+function isDateAllowed(s) {
+    return WINDOWS.some(w => s >= w.start && s <= w.end);
+}
+
+function totalItems() {
+    return FIELDS.reduce((sum, id) => sum + (parseInt(document.getElementById(id).value) || 0), 0);
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+
+    document.querySelectorAll('.collegeCard').forEach(function (card) {
+        const name  = card.querySelector('h3').textContent.trim();
+        const space = parseInt(card.getAttribute('data-space')) || 0;
+        const btn   = card.querySelector('.selectBtn');
+        collegeSpaces[name] = space;
+
+        if (space <= 0) {
+            btn.textContent = "Full";
+            btn.disabled = true;
+            btn.classList.add('full');
+        }
+
+        btn.addEventListener('click', function () {
+            selectCollege(btn, name, btn.getAttribute('data-id'));
         });
+    });
 
-        function getCollegeSpace(collegeName) {
-            return collegeSpaces[collegeName] ?? 0;
+    initDates();
+    initDropdowns();
+    checkItemLimit();
+});
+
+function selectCollege(button, collegeName, collegeId) {
+    if ((collegeSpaces[collegeName] ?? 0) <= 0) return;
+
+    document.querySelectorAll('.selectBtn').forEach(btn => {
+        if (!btn.classList.contains('full')) {
+            btn.textContent = "Select";
+            btn.classList.remove('selectCollege');
         }
+    });
 
-        function reduceCollegeSpace(collegeName, units) {
-            if (collegeSpaces.hasOwnProperty(collegeName)) {
-                collegeSpaces[collegeName] -= units;
-                document.querySelectorAll('.collegeCard').forEach(function (card) {
-                    let name = card.querySelector('h3').textContent.trim();
-                    let btn  = card.querySelector('.selectBtn');
-                    if (name === collegeName) {
-                        card.querySelector('p span').textContent = collegeSpaces[collegeName];
-                        if (collegeSpaces[collegeName] <= 0) {
-                            btn.textContent = "Full";
-                            btn.disabled = true;
-                            btn.classList.add('full');
-                        }
-                    }
-                });
-            }
+    button.textContent = "Selected";
+    button.classList.add('selectCollege');
+    selectedCollegeName = collegeName;
+    document.getElementById('residentialCollege').value = collegeId;
+}
+
+function initDates() {
+    const drop   = document.getElementById('dropOffDatePicker');
+    const pickup = document.getElementById('pickupDatePicker');
+    const now    = new Date();
+
+    // Lepas 11:00 pagi, hari ini tak boleh lagi untuk drop-off
+    const pastEleven = now.getHours() > 11 ||
+        (now.getHours() === 11 && (now.getMinutes() > 0 || now.getSeconds() > 0));
+
+    const start = new Date(now);
+    if (pastEleven) start.setDate(start.getDate() + 1);
+    let min = fmtDate(start);
+
+    let winMin = null, winMax = null;
+    WINDOWS.forEach(w => {
+        if (!winMin || w.start < winMin) winMin = w.start;
+        if (!winMax || w.end   > winMax) winMax = w.end;
+    });
+    if (winMin && winMin > min) min = winMin;
+
+    drop.min = min;
+    drop.max = winMax;
+    pickup.min = addDays(min, 1);
+    pickup.max = winMax;
+
+    drop.addEventListener('change', function () {
+        if (this.value) {
+            pickup.min = addDays(this.value, 1);
+            if (pickup.value && pickup.value <= this.value) pickup.value = '';
         }
+    });
+}
 
-        function checkItemLimit() {
-            const qtyInputs = [
-                'bigBagQty', 'medBagQty', 'smallBagQty',
-                'largeLugQty', 'medLugQty', 'smallLugQty',
-                'bigBoxQty', 'medBoxQty', 'smallBoxQty',
-                'bucketInput', 'otherQty'
-            ];
-
-            let totalItems = 0;
-            qtyInputs.forEach(id => {
-                totalItems += parseInt(document.getElementById(id).value) || 0;
-            });
-
-            const limitReached = totalItems >= 3;
-            // Clamp any input that pushes total over 3
-            qtyInputs.forEach(id => {
-                const el = document.getElementById(id);
-                const val = parseInt(el.value) || 0;
-                const others = qtyInputs.reduce((s, oid) => s + (oid !== id ? (parseInt(document.getElementById(oid).value) || 0) : 0), 0);
-                if (others + val > 3) { el.value = Math.max(0, 3 - others); }
-            });
-            const reminder = document.getElementById('itemLimitReminder');
-
-            reminder.style.color = limitReached ? '#c0392b' : '#e74c3c';
-            reminder.textContent = limitReached
-                ? '* Limit reached! Reduce items to add more.'
-                : '* Maximum 3 items per booking.';
-
-            document.querySelectorAll('.chooseBtn').forEach(btn => {
-                if (limitReached) {
-                    btn.disabled = true;
-                    btn.style.backgroundColor = '#888888';
-                    btn.style.cursor = 'not-allowed';
-                } else {
-                    btn.disabled = false;
-                    btn.style.backgroundColor = '#241253';
-                    btn.style.cursor = 'pointer';
-                }
-            });
-
-            const dropdownInputs = [
-                'bigBagQty', 'medBagQty', 'smallBagQty',
-                'largeLugQty', 'medLugQty', 'smallLugQty',
-                'bigBoxQty', 'medBoxQty', 'smallBoxQty'
-            ];
-
-            dropdownInputs.forEach(id => {
-                const input = document.getElementById(id);
-                const val   = parseInt(input.value) || 0;
-
-                if (limitReached && val === 0) {
-                    input.disabled = true;
-                    input.style.backgroundColor = '#aaaaaa';
-                    input.style.color = '#666666';
-                } else {
-                    input.disabled = false;
-                    input.style.backgroundColor = '#E8E9DE';
-                    input.style.color = '#241253';
-                }
-            });
-
-            const bucketInput = document.getElementById('bucketInput');
-            const otherInput  = document.getElementById('otherQty');
-
-            bucketInput.disabled = limitReached && (parseInt(bucketInput.value) || 0) === 0;
-            otherInput.disabled  = limitReached && (parseInt(otherInput.value)  || 0) === 0;
-
-            bucketInput.style.backgroundColor = bucketInput.disabled ? '#cccccc' : '#ffffff';
-            otherInput.style.backgroundColor  = otherInput.disabled  ? '#cccccc' : '#ffffff';
-        }
-
-        function selectCollege(button, collegeName, availableSpace, collegeId) {
-            let currentSpace = getCollegeSpace(collegeName);
-            if (currentSpace <= 0) return;
-
-            document.querySelectorAll('.selectBtn').forEach(btn => {
-                if (!btn.classList.contains('full')) {
-                    btn.textContent = "Select";
-                    btn.classList.remove('selectCollege');
-                }
-            });
-
-            button.textContent = "Selected";
-            button.classList.add('selectCollege');
-            selectedCollegeName = collegeName;
-            document.getElementById('residentialCollege').value = collegeId;
-        }
-
-        const currentYear = new Date().getFullYear();
-        document.getElementById('currentYear').innerHTML = currentYear;
-
-        const dropOffDay   = document.getElementById('dropOffDay');
-        const dropOffMonth = document.getElementById('dropOffMonth');
-        const pickupDay    = document.getElementById('pickupDay');
-        const pickupMonth  = document.getElementById('pickupMonth');
-
-        function getDaysInMonth(monthIndex) {
-            return new Date(currentYear, monthIndex + 1, 0).getDate();
-        }
-
-        // ── Booking windows from PHP ──────────────────────────────────────────
-        const bookingWindows = <?php
-            echo json_encode(array_map(function($w) {
-                return ['start' => $w['start_date'], 'end' => $w['end_date']];
-            }, $activeWindows));
-        ?>;
-
-        // Get min and max allowed dates across all windows
-        function getWindowBounds() {
-            let minDate = null, maxDate = null;
-            bookingWindows.forEach(function(w) {
-                if (!minDate || w.start < minDate) minDate = w.start;
-                if (!maxDate || w.end   > maxDate) maxDate = w.end;
-            });
-            return { minDate, maxDate };
-        }
-
-        // Check if a given YYYY-MM-DD date falls in any window
-        function isDateAllowed(dateStr) {
-            return bookingWindows.some(w => dateStr >= w.start && dateStr <= w.end);
-        }
-
-        function padTwo(n) { return n < 10 ? '0' + n : '' + n; }
-
-        function initDates() {
-            const today      = new Date();
-            const todayMonth = today.getMonth();
-            const todayDay   = today.getDate();
-            const bounds     = getWindowBounds();
-
-            // Working hours cutoff: once past 11:00 AM, "today" is no longer a valid drop-off day.
-            const pastElevenAM = today.getHours() > 11 || (today.getHours() === 11 && (today.getMinutes() > 0 || today.getSeconds() > 0));
-
-            const allMonths = ['January','February','March','April','May','June',
-                               'July','August','September','October','November','December'];
-
-            // Parse window bounds
-            const minParts   = bounds.minDate.split('-');
-            const maxParts   = bounds.maxDate.split('-');
-            const winMinMonth = parseInt(minParts[1]) - 1; // 0-indexed
-            const winMinDay   = parseInt(minParts[2]);
-            const winMaxMonth = parseInt(maxParts[1]) - 1;
-            const winMaxDay   = parseInt(maxParts[2]);
-
-            // Only show months within the window
-            function fillMonths(selectEl, isPickup) {
-                selectEl.innerHTML = '';
-                for (let m = winMinMonth; m <= winMaxMonth; m++) {
-                    // For drop-off: skip months fully before today
-                    const lastDayOfMonth = getDaysInMonth(m);
-                    const dateStr = `${currentYear}-${padTwo(m+1)}-${padTwo(lastDayOfMonth)}`;
-                    if (dateStr < today.toISOString().slice(0,10)) continue;
-
-                    let opt = document.createElement('option');
-                    opt.value       = m;
-                    opt.textContent = allMonths[m];
-                    selectEl.appendChild(opt);
-                }
-                selectEl.selectedIndex = 0;
-            }
-
-            // Returns the currently selected drop-off date as 'YYYY-MM-DD', or null if not yet chosen
-            function getSelectedDropOffDateStr() {
-                if (!dropOffMonth.value || !dropOffDay.value) return null;
-                const m = parseInt(dropOffMonth.value) + 1;
-                return `${currentYear}-${padTwo(m)}-${dropOffDay.value}`;
-            }
-
-            function addDaysToDateStr(dateStr, days) {
-                const d = new Date(dateStr + 'T00:00:00');
-                d.setDate(d.getDate() + days);
-                return `${d.getFullYear()}-${padTwo(d.getMonth()+1)}-${padTwo(d.getDate())}`;
-            }
-
-            function fillDaysFiltered(selectElement, monthIndex, isPickup) {
-                selectElement.innerHTML = '';
-                const totalDays = getDaysInMonth(monthIndex);
-
-                // Start day: today (or tomorrow if past working hours) for drop-off;
-                // for pickup, start from the day after the currently selected drop-off date.
-                let startDay = 1;
-                if (isPickup) {
-                    const dropOffStr = getSelectedDropOffDateStr();
-                    const minPickupStr = dropOffStr ? addDaysToDateStr(dropOffStr, 1) : null;
-                    if (monthIndex === todayMonth) {
-                        startDay = todayDay + 1;
-                    }
-                    if (minPickupStr) {
-                        const minParts2 = minPickupStr.split('-');
-                        const minMonth2 = parseInt(minParts2[1]) - 1;
-                        const minDay2   = parseInt(minParts2[2]);
-                        if (monthIndex < minMonth2) {
-                            startDay = totalDays + 1; // whole month is before the allowed pickup start — nothing selectable
-                        } else if (monthIndex === minMonth2 && minDay2 > startDay) {
-                            startDay = minDay2;
-                        }
-                    }
-                } else {
-                    if (monthIndex === todayMonth) {
-                        startDay = pastElevenAM ? todayDay + 1 : todayDay;
-                    }
-                }
-
-                // Don't go before window start day if in window's first month
-                if (monthIndex === winMinMonth && winMinDay > startDay) {
-                    startDay = winMinDay;
-                }
-
-                // End day: don't exceed window end day if in window's last month
-                let endDay = totalDays;
-                if (monthIndex === winMaxMonth && winMaxDay < endDay) {
-                    endDay = winMaxDay;
-                }
-
-                for (let i = startDay; i <= endDay; i++) {
-                    const dateStr = `${currentYear}-${padTwo(monthIndex+1)}-${padTwo(i)}`;
-                    if (!isDateAllowed(dateStr)) continue;
-                    let opt = document.createElement('option');
-                    opt.value       = padTwo(i);
-                    opt.textContent = i;
-                    selectElement.appendChild(opt);
-                }
-            }
-
-            fillMonths(dropOffMonth, false);
-            fillMonths(pickupMonth,  true);
-
-            fillDaysFiltered(dropOffDay, parseInt(dropOffMonth.value || winMinMonth), false);
-            fillDaysFiltered(pickupDay,  parseInt(pickupMonth.value  || winMinMonth), true);
-
-            dropOffMonth.addEventListener('change', function () {
-                fillDaysFiltered(dropOffDay, parseInt(this.value), false);
-                // Drop-off changed, so pickup's minimum allowed date shifts too
-                fillDaysFiltered(pickupDay, parseInt(pickupMonth.value), true);
-            });
-
-            dropOffDay.addEventListener('change', function () {
-                fillDaysFiltered(pickupDay, parseInt(pickupMonth.value), true);
-            });
-
-            pickupMonth.addEventListener('change', function () {
-                fillDaysFiltered(pickupDay, parseInt(this.value), true);
-            });
-        }
-
-        function initDropdowns() {
-            document.querySelectorAll('.chooseBtn').forEach(button => {
-                button.addEventListener('click', function () {
-                    const targetId       = this.getAttribute('data-target');
-                    const targetDropdown = document.getElementById(targetId);
-
-                    if (targetDropdown.classList.contains('show')) {
-                        targetDropdown.classList.remove('show');
-                        this.innerHTML = 'Choose &#9660;';
-                    } else {
-                        targetDropdown.classList.add('show');
-                        this.innerHTML = 'Close &#9650;';
-                    }
-                });
-            });
-        }
-
-        function calculateTotal() {
-            const qtyInputs = [
-                'bigBagQty', 'medBagQty', 'smallBagQty',
-                'largeLugQty', 'medLugQty', 'smallLugQty',
-                'bigBoxQty', 'medBoxQty', 'smallBoxQty',
-                'bucketInput', 'otherQty'
-            ];
-
-            qtyInputs.forEach(id => {
-                let val = parseInt(document.getElementById(id).value) || 0;
-                if (val < 0) document.getElementById(id).value = 0;
-            });
-
-            let basePrice =
-                (parseInt(document.getElementById('bigBagQty').value)   || 0) * 7  +
-                (parseInt(document.getElementById('medBagQty').value)   || 0) * 5  +
-                (parseInt(document.getElementById('smallBagQty').value) || 0) * 3  +
-                (parseInt(document.getElementById('largeLugQty').value) || 0) * 10 +
-                (parseInt(document.getElementById('medLugQty').value)   || 0) * 8  +
-                (parseInt(document.getElementById('smallLugQty').value) || 0) * 6  +
-                (parseInt(document.getElementById('bigBoxQty').value)   || 0) * 5  +
-                (parseInt(document.getElementById('medBoxQty').value)   || 0) * 3  +
-                (parseInt(document.getElementById('smallBoxQty').value) || 0) * 2  +
-                (parseInt(document.getElementById('bucketInput').value) || 0) * 3  +
-                (parseInt(document.getElementById('otherQty').value)    || 0) * 5;
-
-            if (document.getElementById('emergencyCheckbox').checked) {
-                basePrice += 10;
-            }
-
-            document.getElementById('totalPrice').textContent = basePrice.toFixed(2);
-        }
-
-        function submitBooking() {
-            if (!selectedCollegeName) {
-                alert("Please select a Residential College first.");
-                return false;
-            }
-
-            let totalItems = 0;
-            const qtyInputs = [
-                'bigBagQty', 'medBagQty', 'smallBagQty',
-                'largeLugQty', 'medLugQty', 'smallLugQty',
-                'bigBoxQty', 'medBoxQty', 'smallBoxQty',
-                'bucketInput', 'otherQty'
-            ];
-
-            qtyInputs.forEach(id => {
-                totalItems += parseInt(document.getElementById(id).value) || 0;
-            });
-
-            if (totalItems <= 0) {
-                alert("Please select at least 1 item to book storage.");
-                return false;
-            }
-
-            if (totalItems > 3) {
-                alert("You can only book a maximum of 3 items per booking.");
-                return false;
-            }
-
-            let spaceAvailable = getCollegeSpace(selectedCollegeName);
-            if (totalItems > spaceAvailable) {
-                alert(`Insufficient storage capacity in ${selectedCollegeName}. Only ${spaceAvailable} units remaining.`);
-                return false;
-            }
-
-            let dropMonthNum      = parseInt(dropOffMonth.value) + 1;
-            let formattedDropMonth = dropMonthNum < 10 ? '0' + dropMonthNum : dropMonthNum;
-            let fullDropOffDate    = `${currentYear}-${formattedDropMonth}-${dropOffDay.value}`;
-
-            let pickMonthNum      = parseInt(pickupMonth.value) + 1;
-            let formattedPickMonth = pickMonthNum < 10 ? '0' + pickMonthNum : pickMonthNum;
-            let fullPickupDate     = `${currentYear}-${formattedPickMonth}-${pickupDay.value}`;
-
-            if (new Date(fullPickupDate) <= new Date(fullDropOffDate)) {
-                alert("Invalid configuration: Pickup date must occur after the drop-off date.");
-                return false;
-            }
-
-            document.getElementById('dropOffDate').value = fullDropOffDate;
-            document.getElementById('pickupDate').value  = fullPickupDate;
-
-            if (document.getElementById('emergencyCheckbox').checked) {
-                document.getElementById('emergency').name  = "emergency";
-                document.getElementById('emergency').value = "Y";
+function initDropdowns() {
+    document.querySelectorAll('.chooseBtn').forEach(button => {
+        button.addEventListener('click', function () {
+            const dd = document.getElementById(this.getAttribute('data-target'));
+            if (dd.classList.contains('show')) {
+                dd.classList.remove('show');
+                this.innerHTML = 'Choose &#9660;';
             } else {
-                document.getElementById('emergency').removeAttribute('name');
+                dd.classList.add('show');
+                this.innerHTML = 'Close &#9650;';
             }
+        });
+    });
+}
 
-            reduceCollegeSpace(selectedCollegeName, totalItems);
-            return true;
+function checkItemLimit() {
+    // Hadkan supaya jumlah tak lebih MAX_ITEMS
+    FIELDS.forEach(id => {
+        const el  = document.getElementById(id);
+        const val = parseInt(el.value) || 0;
+        const others = totalItems() - val;
+        if (val < 0) el.value = 0;
+        if (others + val > MAX_ITEMS) el.value = Math.max(0, MAX_ITEMS - others);
+    });
+
+    const limitReached = totalItems() >= MAX_ITEMS;
+    const reminder = document.getElementById('itemLimitReminder');
+    reminder.style.color = limitReached ? '#c0392b' : '#e74c3c';
+    reminder.textContent = limitReached
+        ? '* Limit reached! Reduce items to add more.'
+        : '* Maximum ' + MAX_ITEMS + ' items per booking.';
+
+    FIELDS.forEach(id => {
+        const el = document.getElementById(id);
+        const val = parseInt(el.value) || 0;
+        el.disabled = limitReached && val === 0;
+        if (id === 'bucketQty' || id === 'otherQty') {
+            el.style.backgroundColor = el.disabled ? '#cccccc' : '#ffffff';
+        } else {
+            el.style.backgroundColor = el.disabled ? '#aaaaaa' : '#E8E9DE';
         }
-    </script>
+    });
 
-    <script>
-        // ── Restrict dates to active booking windows ──────────────────────────
-        // Window date validation is now handled inside initDates() above.
-        // This block only handles final submit validation.
+    document.querySelectorAll('.chooseBtn').forEach(btn => {
+        btn.disabled = limitReached;
+        btn.style.backgroundColor = limitReached ? '#888888' : '#241253';
+        btn.style.cursor = limitReached ? 'not-allowed' : 'pointer';
+    });
+}
 
-        const origSubmit = window.submitBooking;
-        window.submitBooking = function() {
-            const dropOff = document.getElementById('dropOffDate')?.value;
-            const pickup  = document.getElementById('pickupDate')?.value;
-            if (dropOff && !isDateAllowed(dropOff)) {
-                alert('Selected drop-off date is outside the allowed booking period.');
-                return false;
-            }
-            if (pickup && !isDateAllowed(pickup)) {
-                alert('Selected pick-up date is outside the allowed booking period.');
-                return false;
-            }
-            return origSubmit ? origSubmit() : true;
-        };
-    </script>
+function calculateTotal() {
+    let price = 0;
+    FIELDS.forEach(id => {
+        price += (parseInt(document.getElementById(id).value) || 0) * PRICES[id];
+    });
+    if (document.getElementById('emergencyCheckbox').checked) price += EMERGENCY_FEE;
+    document.getElementById('totalPrice').textContent = price.toFixed(2);
+}
+
+function submitBooking() {
+    if (!selectedCollegeName) {
+        alert("Please select a Residential College first.");
+        return false;
+    }
+
+    const total = totalItems();
+    if (total <= 0) {
+        alert("Please select at least 1 item to book storage.");
+        return false;
+    }
+    if (total > MAX_ITEMS) {
+        alert("You can only book a maximum of " + MAX_ITEMS + " items per booking.");
+        return false;
+    }
+
+    const space = collegeSpaces[selectedCollegeName] ?? 0;
+    if (total > space) {
+        alert("Insufficient storage capacity in " + selectedCollegeName + ". Only " + space + " units remaining.");
+        return false;
+    }
+
+    const dropDate   = document.getElementById('dropOffDatePicker').value;
+    const pickupDate = document.getElementById('pickupDatePicker').value;
+
+    if (!dropDate || !pickupDate) {
+        alert("Please select both drop-off and pickup dates.");
+        return false;
+    }
+    if (pickupDate <= dropDate) {
+        alert("Pickup date must occur after the drop-off date.");
+        return false;
+    }
+    if (!isDateAllowed(dropDate)) {
+        alert("Selected drop-off date is outside the allowed booking period.");
+        return false;
+    }
+    if (!isDateAllowed(pickupDate)) {
+        alert("Selected pick-up date is outside the allowed booking period.");
+        return false;
+    }
+
+    document.getElementById('dropOffDate').value = dropDate;
+    document.getElementById('pickupDate').value  = pickupDate;
+
+    const em = document.getElementById('emergency');
+    if (document.getElementById('emergencyCheckbox').checked) {
+        em.name = "emergency";
+        em.value = "Y";
+    } else {
+        em.removeAttribute('name');
+    }
+
+    return true;
+}
+</script>
 
 <?php endif; ?>
 </body>

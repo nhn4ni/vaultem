@@ -164,7 +164,9 @@ $b = $bRes->fetch_assoc();
 $bStmt->close();
 
 // ── Fetch items ───────────────────────────────────────────────────────────────
-$iRes = $conn->query("SELECT Item_Name, Quantity, Price FROM item WHERE Booking_ID = $bid");
+$iRes = $conn->query("SELECT Item_Name, Item_Category, Quantity, Price FROM item WHERE Booking_ID = $bid");
+$fragRes    = $conn->query("SELECT COUNT(*) AS c FROM item WHERE Booking_ID = $bid AND Item_Category = 'Fragile'");
+$hasFragile = $fragRes && (int)$fragRes->fetch_assoc()['c'] > 0;
 
 $bstat  = strtolower($b['Booking_Status']);
 $isPrio = $b['Booking_Priority'] === 'Y';
@@ -424,6 +426,7 @@ $conn->close();
         <div class="booking-header">
             <span class="booking-id-label">Booking #<?php echo $bid; ?></span>
             <?php if ($isPrio): ?><span class="priority-badge">EMERGENCY</span><?php endif; ?>
+<?php if ($hasFragile): ?><span class="priority-badge" style="background:#e67e22;">FRAGILE</span><?php endif; ?>
             <span class="status-badge status-<?php echo $bstat; ?>"><?php echo htmlspecialchars($b['Booking_Status']); ?></span>
         </div>
 
@@ -502,7 +505,11 @@ $conn->close();
                     <tbody>
                     <?php while ($it = $iRes->fetch_assoc()): ?>
                     <tr>
-                        <td><?php echo htmlspecialchars($it['Item_Name']); ?></td>
+                        <td><?php echo htmlspecialchars($it['Item_Name']); ?>
+                        <?php if ($it['Item_Category'] === 'Fragile'): ?>
+                        <span style="background:#e74c3c;color:#fff;padding:2px 8px;border-radius:10px;font-size:0.7rem;font-weight:bold;">FRAGILE</span>
+                        <?php endif; ?>
+                        </td>
                         <td><?php echo $it['Quantity']; ?></td>
                         <td><?php echo number_format((float)$it['Price'], 2); ?></td>
                         <td>RM <?php echo number_format((float)($it['Quantity'] * $it['Price']), 2); ?></td>
@@ -1279,7 +1286,12 @@ $conn->close();
                     </span>
                 </div>
                 <?php endif; ?>
-                <?php if ($iRes && $iRes->num_rows > 0): ?>
+                <?php if ($hasFragile): ?>
+<div style="background:#fff3cd; border:1px solid #e0c36a; color:#7a5b00; border-radius:10px; padding:10px 14px; margin-top:14px; font-size:0.9rem;">
+    &#9888; <strong>Fragile items:</strong> Handle with care during drop-off, storage and pick-up.
+</div>
+<?php endif; ?>
+<?php if ($iRes && $iRes->num_rows > 0): ?>
                 <table class="items-table" style="margin-top:14px;">
                     <thead><tr><th>Item</th><th>Qty</th><th>Price (RM)</th><th>Subtotal</th></tr></thead>
                     <tbody>
