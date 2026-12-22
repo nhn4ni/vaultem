@@ -117,9 +117,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         die("Booking is currently closed.");
     }
 
-    $residential_id = (int)($_POST['residentialCollege'] ?? 0);
-    $dropOffDate    = $_POST['dropOffDate'] ?? '';
-    $pickupDate     = $_POST['pickupDate'] ?? '';
+    $residential_id  = (int)($_POST['residentialCollege'] ?? 0);
+    $dropOffDate     = $_POST['dropOffDate'] ?? '';
+    $pickupDate      = $_POST['pickupDate'] ?? '';
     $bookingPriority = isset($_POST['emergency']) ? 'Y' : 'N';
     $itemCategory    = isset($_POST['fragile']) ? 'Fragile' : 'Storage';
     $paymentStatus   = 'N';
@@ -263,14 +263,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // ───────────────────────── DATA UNTUK PAPARAN ─────────────────────────
-$genderEsc = mysqli_real_escape_string($conn, $studentGender);
-$collegeResult = mysqli_query($conn, "
+$colStmt = mysqli_prepare($conn, "
     SELECT rc.Residential_ID, rc.Residential_Block,
            COALESCE(ss.Size, 0) AS Available_Space
     FROM residential_college rc
     LEFT JOIN storespace ss ON rc.Residential_ID = ss.Residential_ID
-    WHERE rc.Gender_Type = '$genderEsc'
+    WHERE rc.Gender_Type = ?
 ");
+mysqli_stmt_bind_param($colStmt, "s", $studentGender);
+mysqli_stmt_execute($colStmt);
+$collegeResult = mysqli_stmt_get_result($colStmt);
 if (!$collegeResult) {
     die("Could not load colleges.");
 }
@@ -282,8 +284,6 @@ foreach ($catalog as $field => $info) {
 $jsWindows = array_map(function ($w) {
     return ['start' => $w['start_date'], 'end' => $w['end_date']];
 }, $activeWindows);
-
-mysqli_close($conn);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -294,58 +294,423 @@ mysqli_close($conn);
 <link rel="icon" type="image/x-icon" href="vaultemLogo.ico">
 <link rel="stylesheet" href="mobile.css" type="text/css">
 <style>
-* { font-family: 'Courier New', Courier, monospace; box-sizing: border-box; }
-body { background-color: #E8E9DE; margin: 0; padding: 20px 40px 160px 40px; }
-.leftContainer { display: flex; justify-content: space-between; align-items: flex-start; gap: 60px; flex-wrap: wrap; }
-#formLayout { color: #241253; flex: 1.3; min-width: 500px; }
-h1 { font-size: 2.2rem; margin-top: 0; margin-bottom: 25px; color: #241253; }
-h3 { font-size: 1.2rem; margin-bottom: 20px; }
-h2 { color: #241253; font-size: 1.2rem; margin-top: 0; margin-bottom: 15px; }
-.collegeGrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; margin-bottom: 40px; }
-.collegeCard { background-color: #241253; color: white; border-radius: 20px; padding: 20px 15px; text-align: center; display: flex; flex-direction: column; justify-content: space-between; align-items: center; min-height: 160px; }
-.collegeCard h3 { margin: 0; font-size: 1.4rem; font-weight: normal; line-height: 1.3; }
-.collegeCard p { margin: 10px 0; font-size: 1rem; color: #d1cbdc; }
-.selectBtn { background-color: #ffffff; color: #241253; border: none; border-radius: 25px; padding: 8px 25px; font-weight: bold; cursor: pointer; font-size: 0.9rem; width: 80%; }
-.selectBtn:disabled, .selectBtn.full { background-color: #888888 !important; color: #cccccc !important; cursor: not-allowed !important; }
-.selectCollege { background-color: #4CAF50 !important; color: white !important; }
-.dateContainer { display: flex; gap: 40px; align-items: flex-start; margin-top: 20px; }
-.dateSection { flex: 1; }
-.dateSection input[type="date"] { background-color: #241253; color: white; border: none; border-radius: 20px; padding: 12px 15px; font-size: 1rem; width: 100%; max-width: 250px; cursor: pointer; }
-.dateSection input[type="date"]::-webkit-calendar-picker-indicator { cursor: pointer; filter: invert(1); }
-#itemDetailsContainer { flex: 1; min-width: 400px; color: #241253; margin-top: 75px; }
-.detailsHeader { display: flex; justify-content: space-between; margin-bottom: 35px; font-weight: bold; font-size: 1.4rem; }
-.itemRow { display: flex; justify-content: space-between; align-items: center; margin-bottom: 35px; font-size: 1.2rem; }
-.itemLeft { display: flex; flex-direction: column; gap: 4px; width: 65%; }
-.itemPrice { font-size: 1.05rem; color: #7a6e93; font-weight: normal; }
-.bagDropdown { background-color: #241253; border-radius: 20px; padding: 0 20px; width: 100%; max-height: 0; opacity: 0; overflow: hidden; transition: all 0.4s ease; }
-.bagDropdown.show { padding: 15px 20px; max-height: 500px; opacity: 1; margin-top: 10px; }
-.bagOption { display: flex; font-size: 1rem; justify-content: space-between; align-items: center; color: white; margin-bottom: 15px; gap: 12px; }
-.bagOption:last-child { margin-bottom: 0; }
-.bagOption input[type="number"] { width: 70px; border: none; border-radius: 15px; padding: 6px 10px; text-align: center; background-color: #E8E9DE; color: #241253; }
-#bucketQty, #otherQty { border-radius: 25px; border: 1px solid #241253; width: 110px; padding: 10px; background-color: white; color: #241253; text-align: center; font-size: 1rem; }
-.chooseBtn { background-color: #241253; border: none; border-radius: 25px; color: #f1f0ea; font-size: 1rem; cursor: pointer; padding: 10px 25px; min-width: 110px; }
-.fragileBox { display: flex; gap: 10px; align-items: center; cursor: pointer; background: #fff3cd; border: 1px solid #e0c36a; border-radius: 15px; padding: 12px 16px; font-size: 1rem; margin-bottom: 25px; }
-.fragileBox input { width: 18px; height: 18px; }
-.sizeGuideBtn { background-color: #241253; color: #f1f0ea; border: none; border-radius: 25px; padding: 10px 25px; font-size: 1rem; cursor: pointer; }
-.feeFooter { position: fixed; bottom: 0; left: 0; right: 0; background-color: #241253; color: white; border-top-left-radius: 30px; border-top-right-radius: 30px; padding: 25px 60px; display: flex; justify-content: space-between; align-items: center; z-index: 20; }
-.feeText { font-size: 2rem; font-weight: bold; }
-.priceAmt { margin-left: 15px; }
-.rightFooterSection { display: flex; align-items: center; gap: 25px; }
-.emergencySection { display: flex; align-items: center; background-color: rgba(255,255,255,0.12); padding: 10px 25px; border-radius: 25px; }
-.emergencySection label { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 1.2rem; }
-.emergencySection input { width: 18px; height: 18px; }
-.emergencyNote { margin-left: 10px; font-size: 1rem; color: #ff0000e0; font-weight: bold; }
-.submitBtn, #backBtn { border: none; border-radius: 25px; padding: 12px 35px; font-size: 1.1rem; font-weight: bold; cursor: pointer; }
-.submitBtn { background-color: #E8E9DE; color: #241253; }
-#backBtn { background-color: #bb3d3d; color: #E8E9DE; }
-.closedBox { max-width: 560px; margin: 80px auto; background: #241253; color: #E8E9DE; border-radius: 20px; padding: 35px; }
-.closedBox a { display: inline-block; background: #E8E9DE; color: #241253; padding: 12px 28px; border-radius: 20px; font-weight: bold; text-decoration: none; margin-top: 15px; }
+*, *::before, *::after {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    box-sizing: border-box;
+}
+body {
+    background-color: #E8E9DE;
+    color: #241253;
+    margin: 0;
+    padding: 28px 44px 150px 44px;
+    line-height: 1.5;
+}
+.leftContainer {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 56px;
+    flex-wrap: wrap;
+    max-width: 1380px;
+    margin: 0 auto;
+}
+#formLayout {
+    color: #241253;
+    flex: 1.3;
+    min-width: 480px;
+}
+h1 {
+    font-size: 2.1rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin: 0 0 22px 0;
+    color: #241253;
+}
+h3 {
+    font-size: 1.05rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #4a3a78;
+    margin: 0 0 16px 0;
+}
+h2 {
+    color: #241253;
+    font-size: 1.05rem;
+    font-weight: 700;
+    margin: 0 0 10px 0;
+}
+
+/* Kolej Grid */
+.collegeGrid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-bottom: 36px;
+}
+.collegeCard {
+    background-color: #241253;
+    color: #ffffff;
+    border-radius: 20px;
+    padding: 20px 14px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    align-items: center;
+    min-height: 158px;
+    border: 2px solid transparent;
+    box-shadow: 0 8px 20px rgba(36, 18, 83, 0.12);
+    transition: transform 0.18s ease, border-color 0.18s ease;
+}
+.collegeCard:hover {
+    transform: translateY(-2px);
+}
+.collegeCard.is-selected {
+    border-color: #4CAF50;
+    box-shadow: 0 10px 24px rgba(76, 175, 80, 0.25);
+}
+.collegeCard h3 {
+    margin: 0;
+    font-size: 1.2rem;
+    font-weight: 700;
+    text-transform: none;
+    letter-spacing: 0;
+    color: #ffffff;
+    line-height: 1.3;
+}
+.collegeCard p {
+    margin: 10px 0 12px;
+    font-size: 0.92rem;
+    color: #d7d1e8;
+    font-variant-numeric: tabular-nums;
+}
+.selectBtn {
+    background-color: #ffffff;
+    color: #241253;
+    border: none;
+    border-radius: 999px;
+    padding: 8px 18px;
+    font-weight: 700;
+    cursor: pointer;
+    font-size: 0.88rem;
+    width: 85%;
+    transition: background-color 0.18s ease, color 0.18s ease;
+}
+.selectBtn:hover:not(:disabled) {
+    background-color: #f3f0ff;
+}
+.selectBtn:disabled, .selectBtn.full {
+    background-color: #6b657d !important;
+    color: #d0ccd9 !important;
+    cursor: not-allowed !important;
+}
+.selectCollege {
+    background-color: #4CAF50 !important;
+    color: #ffffff !important;
+}
+
+/* Tarikh */
+.dateContainer {
+    display: flex;
+    gap: 28px;
+    align-items: flex-start;
+    margin-top: 12px;
+    flex-wrap: wrap;
+}
+.dateSection {
+    flex: 1;
+    min-width: 210px;
+}
+.dateSection input[type="date"] {
+    background-color: #241253;
+    color: #ffffff;
+    border: 2px solid transparent;
+    border-radius: 16px;
+    padding: 12px 16px;
+    font-size: 0.98rem;
+    font-weight: 600;
+    width: 100%;
+    max-width: 260px;
+    cursor: pointer;
+}
+.dateSection input[type="date"]:focus {
+    outline: none;
+    border-color: #7c62db;
+}
+.dateSection input[type="date"]::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+    filter: invert(1);
+}
+.dateHint {
+    margin-top: 16px;
+    font-size: 0.9rem;
+    color: #9e1b2b;
+    font-weight: 600;
+}
+
+/* Item Details */
+#itemDetailsContainer {
+    flex: 1;
+    min-width: 390px;
+    color: #241253;
+    margin-top: 56px;
+    background: rgba(255, 255, 255, 0.55);
+    border: 1px solid rgba(36, 18, 83, 0.12);
+    border-radius: 24px;
+    padding: 26px;
+}
+.detailsHeader {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+    font-weight: 800;
+    font-size: 1.25rem;
+}
+.quotaBadge {
+    background: #241253;
+    color: #ffffff;
+    font-size: 0.85rem;
+    font-weight: 700;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+}
+.quotaBadge.is-full {
+    background: #9e1b2b;
+}
+.itemRow {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 16px 0;
+    border-bottom: 1px solid rgba(36, 18, 83, 0.1);
+    font-size: 1.05rem;
+}
+.itemRow:last-of-type {
+    border-bottom: none;
+}
+.itemLeft {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    width: 66%;
+}
+.itemLeft > span:first-child {
+    font-weight: 700;
+}
+.itemPrice {
+    font-size: 0.9rem;
+    color: #5d517a;
+    font-variant-numeric: tabular-nums;
+}
+.bagDropdown {
+    background-color: #241253;
+    border-radius: 16px;
+    padding: 0 18px;
+    width: 100%;
+    max-height: 0;
+    opacity: 0;
+    overflow: hidden;
+    transition: all 0.3s ease;
+}
+.bagDropdown.show {
+    padding: 14px 18px;
+    max-height: 500px;
+    opacity: 1;
+    margin-top: 10px;
+}
+.bagOption {
+    display: flex;
+    font-size: 0.94rem;
+    justify-content: space-between;
+    align-items: center;
+    color: #ffffff;
+    margin-bottom: 12px;
+    gap: 12px;
+}
+.bagOption:last-child {
+    margin-bottom: 0;
+}
+.bagOption input[type="number"] {
+    width: 72px;
+    border: none;
+    border-radius: 12px;
+    padding: 6px 10px;
+    text-align: center;
+    font-weight: 700;
+    background-color: #E8E9DE;
+    color: #241253;
+    font-variant-numeric: tabular-nums;
+}
+#bucketQty, #otherQty {
+    border-radius: 14px;
+    border: 1.5px solid #241253;
+    width: 110px;
+    padding: 9px 10px;
+    background-color: #ffffff;
+    color: #241253;
+    text-align: center;
+    font-size: 1rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+input[type="number"]:focus {
+    outline: none;
+    box-shadow: 0 0 0 3px rgba(124, 98, 219, 0.35);
+}
+.chooseBtn {
+    background-color: #241253;
+    border: none;
+    border-radius: 999px;
+    color: #ffffff;
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 9px 20px;
+    min-width: 112px;
+    transition: background-color 0.18s ease;
+}
+.chooseBtn:hover {
+    background-color: #381e7d;
+}
+.fragileBox {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    cursor: pointer;
+    background: #fff3cd;
+    border: 1px solid #e0c36a;
+    border-radius: 16px;
+    padding: 13px 16px;
+    font-size: 0.96rem;
+    font-weight: 500;
+    margin: 18px 0 18px;
+}
+.fragileBox input {
+    width: 18px;
+    height: 18px;
+    accent-color: #241253;
+}
+.sizeGuideBtn {
+    background-color: #241253;
+    color: #ffffff;
+    border: none;
+    border-radius: 999px;
+    padding: 10px 22px;
+    font-size: 0.94rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+.sizeGuideBtn:hover {
+    background-color: #381e7d;
+}
+
+/* Footer */
+.feeFooter {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    background-color: #241253;
+    color: #ffffff;
+    border-top-left-radius: 28px;
+    border-top-right-radius: 28px;
+    padding: 20px 52px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    z-index: 20;
+    box-shadow: 0 -10px 30px rgba(15, 7, 36, 0.22);
+}
+.feeText {
+    font-size: 1.65rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+}
+.priceAmt {
+    margin-left: 10px;
+    color: #d8cfff;
+}
+.rightFooterSection {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+.emergencySection {
+    display: flex;
+    align-items: center;
+    background-color: rgba(255,255,255,0.12);
+    padding: 9px 20px;
+    border-radius: 999px;
+    gap: 8px;
+}
+.emergencySection label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 1rem;
+    font-weight: 600;
+}
+.emergencySection input {
+    width: 18px;
+    height: 18px;
+    accent-color: #ff6b7a;
+}
+.emergencyNote {
+    font-size: 0.88rem;
+    color: #ff9aa5;
+    font-weight: 700;
+}
+.submitBtn, #backBtn {
+    border: none;
+    border-radius: 999px;
+    padding: 12px 30px;
+    font-size: 1rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+}
+.submitBtn:hover, #backBtn:hover {
+    transform: translateY(-1px);
+}
+.submitBtn {
+    background-color: #E8E9DE;
+    color: #241253;
+}
+#backBtn {
+    background-color: #c94444;
+    color: #ffffff;
+}
+
+.closedBox {
+    max-width: 560px;
+    margin: 80px auto;
+    background: #241253;
+    color: #E8E9DE;
+    border-radius: 22px;
+    padding: 35px;
+    box-shadow: 0 18px 40px rgba(36, 18, 83, 0.2);
+}
+.closedBox a {
+    display: inline-block;
+    background: #E8E9DE;
+    color: #241253;
+    padding: 12px 26px;
+    border-radius: 999px;
+    font-weight: 700;
+    text-decoration: none;
+    margin-top: 15px;
+}
+
 @media (max-width: 1024px) {
-    body { padding: 20px 20px 200px; }
-    .leftContainer { flex-direction: column; }
-    #formLayout, #itemDetailsContainer { width: 100%; min-width: unset; }
+    body { padding: 20px 18px 200px; }
+    .leftContainer { flex-direction: column; gap: 24px; }
+    #formLayout, #itemDetailsContainer { width: 100%; min-width: unset; margin-top: 0; }
     .collegeGrid { grid-template-columns: repeat(2, 1fr); }
-    .feeFooter { padding: 15px 20px; flex-wrap: wrap; gap: 15px; }
+    .feeFooter { padding: 15px 20px; flex-wrap: wrap; gap: 14px; }
     .rightFooterSection { flex-wrap: wrap; gap: 10px; }
 }
 </style>
@@ -404,15 +769,16 @@ h2 { color: #241253; font-size: 1.2rem; margin-top: 0; margin-bottom: 15px; }
             <input type="date" id="pickupDatePicker" required>
         </div>
     </div>
+    <p class="dateHint">Note: Drop-off and Pick-up window is 8:00 AM - 11:00 AM only.</p>
 </div>
 
 <div id="itemDetailsContainer">
     <div class="detailsHeader">
         <span>Item details</span>
-        <span>Quantity / Options</span>
+        <span class="quotaBadge" id="quotaBadge">0 / <?php echo MAX_ITEMS; ?> items</span>
     </div>
 
-    <p id="itemLimitReminder" style="color:#e74c3c;font-size:1rem;margin:-20px 0 20px 0;">
+    <p id="itemLimitReminder" style="color:#9e1b2b;font-size:0.92rem;font-weight:600;margin:0 0 14px 0;">
         * Maximum <?php echo MAX_ITEMS; ?> items per booking.
     </p>
 
@@ -467,7 +833,7 @@ h2 { color: #241253; font-size: 1.2rem; margin-top: 0; margin-bottom: 15px; }
         <span>My items contain fragile items (handle with care)</span>
     </label>
 
-    <div style="text-align:right; margin-bottom:30px;">
+    <div style="text-align:right;">
         <button type="button" class="sizeGuideBtn" onclick="window.open('size.php', '_blank')">View size guide &#8594;</button>
     </div>
 
@@ -488,7 +854,7 @@ h2 { color: #241253; font-size: 1.2rem; margin-top: 0; margin-bottom: 15px; }
                 <input type="checkbox" id="emergencyCheckbox" onchange="calculateTotal()">
                 <span>Emergency</span>
             </label>
-            <span class="emergencyNote">(+ RM<?php echo (int)EMERGENCY_FEE; ?> for Emergency Booking)</span>
+            <span class="emergencyNote">(+ RM<?php echo (int)EMERGENCY_FEE; ?>)</span>
         </div>
         <button type="button" id="backBtn" onclick="window.location.href='mainStatus.php'">Cancel</button>
         <button type="submit" class="submitBtn">Submit</button>
@@ -525,7 +891,6 @@ function totalItems() {
 }
 
 document.addEventListener('DOMContentLoaded', function () {
-
     document.querySelectorAll('.collegeCard').forEach(function (card) {
         const name  = card.querySelector('h3').textContent.trim();
         const space = parseInt(card.getAttribute('data-space')) || 0;
@@ -551,6 +916,7 @@ document.addEventListener('DOMContentLoaded', function () {
 function selectCollege(button, collegeName, collegeId) {
     if ((collegeSpaces[collegeName] ?? 0) <= 0) return;
 
+    document.querySelectorAll('.collegeCard').forEach(c => c.classList.remove('is-selected'));
     document.querySelectorAll('.selectBtn').forEach(btn => {
         if (!btn.classList.contains('full')) {
             btn.textContent = "Select";
@@ -560,6 +926,7 @@ function selectCollege(button, collegeName, collegeId) {
 
     button.textContent = "Selected";
     button.classList.add('selectCollege');
+    button.closest('.collegeCard').classList.add('is-selected');
     selectedCollegeName = collegeName;
     document.getElementById('residentialCollege').value = collegeId;
 }
@@ -569,7 +936,6 @@ function initDates() {
     const pickup = document.getElementById('pickupDatePicker');
     const now    = new Date();
 
-    // Lepas 11:00 pagi, hari ini tak boleh lagi untuk drop-off
     const pastEleven = now.getHours() > 11 ||
         (now.getHours() === 11 && (now.getMinutes() > 0 || now.getSeconds() > 0));
 
@@ -613,7 +979,6 @@ function initDropdowns() {
 }
 
 function checkItemLimit() {
-    // Hadkan supaya jumlah tak lebih MAX_ITEMS
     FIELDS.forEach(id => {
         const el  = document.getElementById(id);
         const val = parseInt(el.value) || 0;
@@ -622,11 +987,17 @@ function checkItemLimit() {
         if (others + val > MAX_ITEMS) el.value = Math.max(0, MAX_ITEMS - others);
     });
 
-    const limitReached = totalItems() >= MAX_ITEMS;
+    const currentTotal = totalItems();
+    const limitReached = currentTotal >= MAX_ITEMS;
+
+    const badge = document.getElementById('quotaBadge');
+    badge.textContent = currentTotal + ' / ' + MAX_ITEMS + ' items';
+    badge.classList.toggle('is-full', limitReached);
+
     const reminder = document.getElementById('itemLimitReminder');
-    reminder.style.color = limitReached ? '#c0392b' : '#e74c3c';
+    reminder.style.color = limitReached ? '#9e1b2b' : '#5d517a';
     reminder.textContent = limitReached
-        ? '* Limit reached! Reduce items to add more.'
+        ? '* Limit reached! Reduce an item to add another.'
         : '* Maximum ' + MAX_ITEMS + ' items per booking.';
 
     FIELDS.forEach(id => {
@@ -634,16 +1005,10 @@ function checkItemLimit() {
         const val = parseInt(el.value) || 0;
         el.disabled = limitReached && val === 0;
         if (id === 'bucketQty' || id === 'otherQty') {
-            el.style.backgroundColor = el.disabled ? '#cccccc' : '#ffffff';
+            el.style.backgroundColor = el.disabled ? '#e2e2e2' : '#ffffff';
         } else {
-            el.style.backgroundColor = el.disabled ? '#aaaaaa' : '#E8E9DE';
+            el.style.backgroundColor = el.disabled ? '#b9b5c4' : '#E8E9DE';
         }
-    });
-
-    document.querySelectorAll('.chooseBtn').forEach(btn => {
-        btn.disabled = limitReached;
-        btn.style.backgroundColor = limitReached ? '#888888' : '#241253';
-        btn.style.cursor = limitReached ? 'not-allowed' : 'pointer';
     });
 }
 
@@ -716,3 +1081,11 @@ function submitBooking() {
 <?php endif; ?>
 </body>
 </html>
+<?php
+if (isset($colStmt) && $colStmt instanceof mysqli_stmt) {
+    mysqli_stmt_close($colStmt);
+}
+if (isset($conn) && $conn instanceof mysqli) {
+    mysqli_close($conn);
+}
+?>
