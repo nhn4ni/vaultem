@@ -221,7 +221,7 @@ session_start();
         </div>
 
         <div class="backBtnWrap">
-            <button id="closeBtn" onclick="window.location.href='form.php';">Back to Booking Form</button>
+          <button id="closeBtn" onclick="if (window.opener) { window.close(); } else { window.location.href='form.php'; }">Back to Booking Form</button>
         </div>
     </div>
 </body>
